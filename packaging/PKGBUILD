@@ -1,5 +1,5 @@
 # Lives at packaging/PKGBUILD in the ArcWM repo.
-# Milestone 1: clean dwl + bundled static wlroots. scenefx comes next.
+# dwl + bundled static wlroots and scenefx.
 pkgname=arcwm
 pkgver=${ARCWM_VERSION:-0.0.0}
 pkgrel=1
@@ -13,8 +13,10 @@ depends=('wayland' 'libinput' 'libxkbcommon' 'libdrm' 'mesa' 'libglvnd'
 makedepends=('git' 'meson' 'ninja' 'pkgconf' 'wayland-protocols' 'hwdata')
 options=('!lto' '!debug')
 _wlrver=0.20.2
-source=("wlroots::git+https://gitlab.freedesktop.org/wlroots/wlroots.git#tag=$_wlrver")
-sha256sums=('SKIP')
+_fxver=0.5
+source=("wlroots::git+https://gitlab.freedesktop.org/wlroots/wlroots.git#tag=$_wlrver"
+        "scenefx::git+https://github.com/wlrfx/scenefx.git#tag=$_fxver")
+sha256sums=('SKIP' 'SKIP')
 
 prepare() {
   # Build from the committed state of this repo
@@ -31,6 +33,13 @@ build() {
   meson install -C "$srcdir/wlr-build"
 
   export PKG_CONFIG_PATH="$srcdir/deps/lib/pkgconfig"
+
+  meson setup "$srcdir/scenefx" "$srcdir/fx-build" \
+    --prefix="$srcdir/deps" --libdir=lib --buildtype=release \
+    --default-library=static --wrap-mode=nodownload -Dwerror=false \
+    -Dexamples=false -Drenderers=gles2 -Dcolor-management=disabled
+  meson install -C "$srcdir/fx-build"
+
   make -C "$srcdir/arcwm" PKG_CONFIG="pkg-config --static" \
     XWAYLAND="-DXWAYLAND" XLIBS="xcb xcb-icccm"
 }
@@ -39,6 +48,8 @@ package() {
   cd "$srcdir/arcwm"
   install -Dm755 dwl "$pkgdir/usr/bin/arcwm"
   install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE*
+  install -Dm644 "$srcdir/scenefx/LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE.scenefx"
   install -Dm644 /dev/stdin "$pkgdir/usr/share/wayland-sessions/arcwm.desktop" <<EOF
 [Desktop Entry]
 Name=ArcWM
