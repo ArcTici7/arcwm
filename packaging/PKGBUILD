@@ -39,6 +39,7 @@ build() {
     --default-library=static --wrap-mode=nodownload -Dwerror=false \
     -Dexamples=false -Drenderers=gles2 -Dcolor-management=disabled
   meson install -C "$srcdir/fx-build"
+  objcopy -W output_pending_resolution -W output_pending_image_description "$srcdir/deps/lib/libscenefx-0.5.a"
 
   make -C "$srcdir/arcwm" PKG_CONFIG="pkg-config --static" \
     XWAYLAND="-DXWAYLAND" XLIBS="xcb xcb-icccm"
