@@ -1,3 +1,12 @@
+# ArcWM
+
+A Wayland compositor by arcwire, based on dwl, with scenefx effects.
+Query it with `arctl clients`, `arctl outputs` or `arctl version`.
+
+The upstream dwl README follows.
+
+---
+
 # dwl - dwm for Wayland
 
 Join us on our [Discord server]  

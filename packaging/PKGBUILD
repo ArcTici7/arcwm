@@ -48,12 +48,14 @@ build() {
 package() {
   cd "$srcdir/arcwm"
   install -Dm755 dwl "$pkgdir/usr/bin/arcwm"
+  install -Dm755 arctl "$pkgdir/usr/bin/arctl"
   install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE*
   install -Dm644 "$srcdir/scenefx/LICENSE" \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE.scenefx"
   install -Dm644 /dev/stdin "$pkgdir/usr/share/wayland-sessions/arcwm.desktop" <<EOF
 [Desktop Entry]
 Name=ArcWM
+DesktopNames=ArcWM
 Comment=ArcWM Wayland compositor
 Exec=arcwm
 Type=Application
