@@ -25,7 +25,7 @@ prepare() {
 build() {
   meson setup "$srcdir/wlroots" "$srcdir/wlr-build" \
     --prefix="$srcdir/deps" --libdir=lib --buildtype=release \
-    --default-library=static --wrap-mode=nodownload \
+    --default-library=static --wrap-mode=nodownload -Dwerror=false \
     -Dexamples=false -Dxwayland=enabled \
     -Drenderers=gles2 -Dbackends=drm,libinput
   meson install -C "$srcdir/wlr-build"
