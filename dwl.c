@@ -550,6 +550,7 @@ static struct wlr_xwayland *xwayland;
 #include "client.h"
 
 #include "ime.h"
+#include "arcwm_ipc.h"
 
 /* function implementations */
 void
@@ -673,6 +674,8 @@ void
 arrange(Monitor *m)
 {
 	Client *c;
+	int n = 0;
+	unsigned int bw;
 
 	if (!m->wlr_output->enabled)
 		return;
@@ -682,6 +685,22 @@ arrange(Monitor *m)
 			client_set_suspended(c, !VISIBLEON(c, m)
 					&& (!c->image_capture_source
 					|| wl_list_empty(&c->image_capture_source->resources)));
+	}
+
+	/* smart borders: a lone window on a monitor gets no border */
+	wl_list_for_each(c, &clients, link)
+		if (c->mon == m && VISIBLEON(c, m))
+			n++;
+	wl_list_for_each(c, &clients, link) {
+		if (c->mon != m || !VISIBLEON(c, m) || c->isfullscreen
+				|| client_is_unmanaged(c))
+			continue;
+		bw = smartborders && n == 1 ? 0 : borderpx;
+		if (c->bw == bw)
+			continue;
+		c->bw = bw;
+		if (c->isfloating)
+			resize(c, c->geom, 0);
 	}
 
 	strncpy(m->ltsymbol, m->lt[m->sellt]->symbol, LENGTH(m->ltsymbol));
@@ -915,6 +934,7 @@ cleanup(void)
 	wlr_xwayland_destroy(xwayland);
 	xwayland = NULL;
 #endif
+	ipc_finish();
 	wl_display_destroy_clients(dpy);
 	if (child_pid > 0) {
 		kill(-child_pid, SIGTERM);
@@ -949,6 +969,7 @@ cleanup(void)
 void
 cleanupmon(struct wl_listener *listener, void *data)
 {
+	DwlIpcOutput *ipc_output, *ipc_output_tmp;
 	Monitor *m = wl_container_of(listener, m, destroy);
 	LayerSurface *l, *tmp;
 	struct wlr_virtual_pointer_v1 *pointer;
@@ -964,7 +985,6 @@ cleanupmon(struct wl_listener *listener, void *data)
 	 * destroyed below uncover would be sent wl_surface.enter for it */
 	wlr_scene_output_destroy(m->scene_output);
 
-	DwlIpcOutput *ipc_output, *ipc_output_tmp;
 	wl_list_for_each_safe(ipc_output, ipc_output_tmp, &m->dwl_ipc_outputs, link)
 		wl_resource_destroy(ipc_output->resource);
 
@@ -1844,7 +1864,7 @@ dwl_ipc_output_set_client_tags(struct wl_client *client, struct wl_resource *res
 
 	selected_client->tags = newtags;
 	if (selmon == monitor)
-		focusclient(focustop(monitor), 1);
+		focusclient(focustop(monitor), NULL, 1);
 	arrange(selmon);
 	printstatus();
 }
@@ -1889,7 +1909,7 @@ dwl_ipc_output_set_tags(struct wl_client *client, struct wl_resource *resource, 
 
 	monitor->tagset[monitor->seltags] = newtags;
 	if (selmon == monitor)
-		focusclient(focustop(monitor), 1);
+		focusclient(focustop(monitor), NULL, 1);
 	arrange(monitor);
 	printstatus();
 }
@@ -2975,6 +2995,7 @@ run(char *startup_cmd)
 	if (!socket)
 		die("startup: display_add_socket_auto");
 	setenv("WAYLAND_DISPLAY", socket, 1);
+	ipc_init(socket);
 
 	/* Start the backend. This will enumerate outputs and inputs, become the DRM
 	 * master, etc */
@@ -3520,7 +3541,7 @@ spawn(const Arg *arg)
 		dup2(STDERR_FILENO, STDOUT_FILENO);
 		setsid();
 		execvp(((char **)arg->v)[0], (char **)arg->v);
-		die("dwl: execvp %s failed:", ((char **)arg->v)[0]);
+		die("arcwm: execvp %s failed:", ((char **)arg->v)[0]);
 	}
 }
 
@@ -4229,7 +4250,7 @@ main(int argc, char *argv[])
 		else if (c == 'd')
 			log_level = WLR_DEBUG;
 		else if (c == 'v')
-			die("dwl " VERSION);
+			die("arcwm " VERSION);
 		else
 			goto usage;
 	}
