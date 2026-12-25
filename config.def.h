@@ -7,7 +7,9 @@
 static const int sloppyfocus               = 1;  /* focus follows mouse */
 static const int bypass_surface_visibility = 0;  /* 1 means idle inhibitors will disable idle tracking even if it's surface isn't visible  */
 static const unsigned int borderpx         = 1;  /* border pixel of windows */
-static const int smartborders             = 1;  /* 1 means no border on a lone window */
+static const int smartborders              = 1;  /* 1 means no border on a lone window */
+static const int gaps_in                   = 6;  /* inner gap between dwindle windows */
+static const int gaps_out                  = 10; /* outer gap around work area */
 static const unsigned int snap             = 32; /* snap pixel */
 static const float rootcolor[]             = COLOR(0x222222ff);
 static const float bordercolor[]           = COLOR(0x444444ff);
@@ -39,6 +41,7 @@ static const Rule rules[] = {
 /* layout(s) */
 static const Layout layouts[] = {
 	/* symbol     arrange function */
+	{ "[D]",      dwindle }, /* native Hyprland-style dwindle */
 	{ "[]=",      tile },
 	{ "><>",      NULL },    /* no layout function means floating behavior */
 	{ "[M]",      monocle },

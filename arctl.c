@@ -1,4 +1,4 @@
-/* arctl: query a running ArcWM */
+/* arctl: query ArcWM state or toggle effects for GameMode */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,12 +13,19 @@ main(int argc, char *argv[])
 	const char *path = getenv("ARCWM_SOCKET");
 	const char *dir = getenv("XDG_RUNTIME_DIR");
 	const char *display = getenv("WAYLAND_DISPLAY");
-	char buf[4096];
+	char msg[64], buf[4096];
 	ssize_t n;
-	int fd, len, failed = 0, first = 1;
+	int fd, len, mlen, failed = 0, first = 1;
 
-	if (argc != 2) {
-		fprintf(stderr, "usage: arctl clients|outputs|version\n");
+	if (argc < 2 || argc > 3) {
+		fprintf(stderr, "usage: arctl clients|outputs|version|effects [on|off|toggle|status]\n");
+		return 2;
+	}
+	mlen = argc == 3
+			? snprintf(msg, sizeof(msg), "%s %s", argv[1], argv[2])
+			: snprintf(msg, sizeof(msg), "%s", argv[1]);
+	if (mlen < 0 || mlen >= (int)sizeof(msg)) {
+		fprintf(stderr, "arctl: command too long\n");
 		return 2;
 	}
 	if (path)
@@ -31,7 +38,7 @@ main(int argc, char *argv[])
 	if (len < 0 || len >= (int)sizeof(addr.sun_path)
 			|| (fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0
 			|| connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0
-			|| write(fd, argv[1], strlen(argv[1])) < 0) {
+			|| write(fd, msg, (size_t)mlen) < 0) {
 		fprintf(stderr, "arctl: cannot reach ArcWM (is it running?)\n");
 		return 1;
 	}

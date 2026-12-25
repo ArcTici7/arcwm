@@ -19,7 +19,8 @@ LDLIBS    = `$(PKG_CONFIG) --libs $(PKGS)` $(FX_LIBS) $(WLR_LIBS) -lm $(LIBS)
 all: dwl arctl
 arctl: arctl.c config.mk
 	$(CC) arctl.c -D_POSIX_C_SOURCE=200809L $(CFLAGS) $(LDFLAGS) -o $@
-dwl: dwl.c arcwm_ipc.h client.h config.h ime.h util.h config.mk cursor-shape-v1-protocol.h \
+dwl: dwl.c arcwm_ipc.h arcwm_dwindle.h arcwm_config.h arcwm_throttle.h \
+	arcwm_throttle_core.h client.h config.h ime.h util.h config.mk cursor-shape-v1-protocol.h \
 	ext-image-copy-capture-v1-protocol.h \
 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
 	wlr-output-power-management-unstable-v1-protocol.h xdg-shell-protocol.h \
@@ -59,8 +60,11 @@ dwl-ipc-unstable-v2-protocol.c:
 
 config.h:
 	cp config.def.h $@
+test:
+	$(CC) -std=c11 -Wall -Wextra -Werror -O2 -I. tests/test_arcwm.c -o test_arcwm && ./test_arcwm
+
 clean:
-	rm -f dwl arctl *.o *-protocol.h *-protocol.c
+	rm -f dwl arctl test_arcwm *.o *-protocol.h *-protocol.c
 
 dist: clean
 	mkdir -p dwl-$(VERSION)

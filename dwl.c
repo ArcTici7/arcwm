@@ -165,6 +165,8 @@ typedef struct {
 	unsigned int bw;
 	uint32_t tags;
 	int isfloating, isurgent, isfullscreen;
+	int background_max_fps, split_flipped;
+	float split_ratio;
 } Client;
 
 typedef struct {
@@ -550,6 +552,14 @@ static struct wlr_xwayland *xwayland;
 #include "client.h"
 
 #include "ime.h"
+#include "arcwm_dwindle.h"
+#include "arcwm_config.h"
+static int arcwm_effects_enabled = 1;
+static int arcwm_throttle_hidden_only = 1;
+static int arcwm_safe_mode = 0;
+static void dwindle(Monitor *m);
+static void arcwm_apply_effects(void);
+#include "arcwm_throttle.h"
 #include "arcwm_ipc.h"
 
 /* function implementations */
@@ -616,7 +626,7 @@ applygeom(Client *c)
 			.area = { c->bw, c->bw, c->geom.width - 2 * c->bw, c->geom.height - 2 * c->bw },
 			.corners = corner_radii_all(radius) });
 
-	wlr_scene_node_set_enabled(&c->shadow->node, shadow_sigma && !c->isfullscreen);
+	wlr_scene_node_set_enabled(&c->shadow->node, arcwm_effects_enabled && shadow_sigma && !c->isfullscreen);
 	wlr_scene_shadow_set_size(c->shadow, c->geom.width + 2 * shadow_sigma,
 			c->geom.height + 2 * shadow_sigma);
 	wlr_scene_shadow_set_corner_radius(c->shadow, outer);
@@ -626,7 +636,7 @@ applygeom(Client *c)
 			.corners = corner_radii_all(outer) });
 
 	/* The fullscreen background hides what's behind fullscreen windows */
-	wlr_scene_node_set_enabled(&c->blur->node, blur_data.num_passes && !c->isfullscreen);
+	wlr_scene_node_set_enabled(&c->blur->node, arcwm_effects_enabled && blur_data.num_passes && !c->isfullscreen);
 	wlr_scene_node_set_position(&c->blur->node, c->bw, c->bw);
 	wlr_scene_blur_set_size(c->blur, c->geom.width - 2 * c->bw, c->geom.height - 2 * c->bw);
 	wlr_scene_blur_set_corner_radius(c->blur, radius);
@@ -687,15 +697,18 @@ arrange(Monitor *m)
 					|| wl_list_empty(&c->image_capture_source->resources)));
 	}
 
-	/* smart borders: a lone window on a monitor gets no border */
+	/* smart borders: only count managed tiled windows */
 	wl_list_for_each(c, &clients, link)
-		if (c->mon == m && VISIBLEON(c, m))
+		if (c->mon == m && VISIBLEON(c, m) && !c->isfloating
+				&& !c->isfullscreen && !client_is_unmanaged(c))
 			n++;
 	wl_list_for_each(c, &clients, link) {
 		if (c->mon != m || !VISIBLEON(c, m) || c->isfullscreen
 				|| client_is_unmanaged(c))
 			continue;
-		bw = smartborders && n == 1 ? 0 : borderpx;
+		bw = c->isfloating ? borderpx
+			: arcwm_smart_border_width(smartborders, borderpx, n,
+				c->isfullscreen, 0);
 		if (c->bw == bw)
 			continue;
 		c->bw = bw;
@@ -934,6 +947,7 @@ cleanup(void)
 	wlr_xwayland_destroy(xwayland);
 	xwayland = NULL;
 #endif
+	arcwm_throttle_finish();
 	ipc_finish();
 	wl_display_destroy_clients(dpy);
 	if (child_pid > 0) {
@@ -1217,7 +1231,7 @@ commitpopup(struct wl_listener *listener, void *data)
 int
 cornerradius(Client *c)
 {
-	if (c->isfullscreen || (corner_radius_only_floating && !c->isfloating
+	if (!arcwm_effects_enabled || c->isfullscreen || (corner_radius_only_floating && !c->isfloating
 			&& c->mon && c->mon->lt[c->mon->sellt]->arrange))
 		return 0;
 	return corner_radius;
@@ -1989,6 +2003,10 @@ focusclient(Client *c, LayerSurface *l, int lift)
 
 	if (locked)
 		return;
+
+	/* Flush held background_max_fps frames immediately on focus */
+	if (c)
+		arcwm_throttle_flush_client(c);
 
 	/* Raise client in stacking order if requested */
 	if (c && lift)
@@ -3436,8 +3454,7 @@ setup(void)
 	input_method_relay = input_method_relay_create();
 
 	wl_global_create(dpy, &zdwl_ipc_manager_v2_interface, 2, NULL, dwl_ipc_manager_bind);
-
-	wl_global_create(dpy, &zdwl_ipc_manager_v2_interface, 2, NULL, dwl_ipc_manager_bind);
+	arcwm_throttle_init();
 
 	/* Make sure XWayland clients don't connect to the parent X server,
 	 * e.g when running in the x11 backend or the wayland backend and the
@@ -3606,6 +3623,66 @@ tile(Monitor *m)
 			ty += c->geom.height;
 		}
 		i++;
+	}
+}
+
+void
+arcwm_apply_effects(void)
+{
+	Client *c;
+	wl_list_for_each(c, &clients, link) {
+		if (c->shadow)
+			wlr_scene_node_set_enabled(&c->shadow->node,
+				arcwm_effects_enabled && shadow_sigma && !c->isfullscreen);
+		if (c->blur)
+			wlr_scene_node_set_enabled(&c->blur->node,
+				arcwm_effects_enabled && blur_data.num_passes && !c->isfullscreen);
+		if (c->mon)
+			resize(c, c->geom, 0);
+	}
+}
+
+void
+dwindle(Monitor *m)
+{
+	ArcwmDwindleInput in[256];
+	ArcwmDwindlePlacement out[256];
+	Client *map[256];
+	Client *c;
+	size_t n = 0, placed, i;
+	ArcwmDwindleConfig cfg = {
+		.gaps_in = arcwm_safe_mode ? 0 : gaps_in,
+		.gaps_out = arcwm_safe_mode ? 0 : gaps_out,
+		.border_px = borderpx,
+		.smart_borders = smartborders,
+		.default_ratio = 0.5f,
+	};
+	ArcwmRect area = { m->w.x, m->w.y, m->w.width, m->w.height };
+
+	wl_list_for_each(c, &clients, link) {
+		if (!VISIBLEON(c, m) || n >= 256)
+			continue;
+		map[n] = c;
+		in[n] = (ArcwmDwindleInput){
+			.id = (int)n,
+			.is_floating = c->isfloating,
+			.is_fullscreen = c->isfullscreen,
+			.is_unmanaged = client_is_unmanaged(c),
+			.split_flipped = c->split_flipped,
+			.split_ratio = c->split_ratio,
+		};
+		n++;
+	}
+	placed = arcwm_dwindle_layout(area, &cfg, in, n, out, 256);
+	for (i = 0; i < placed; i++) {
+		Client *tc = map[out[i].id];
+		tc->bw = out[i].border_px;
+		resize(tc, (struct wlr_box){
+			.x = out[i].geom.x,
+			.y = out[i].geom.y,
+			.width = out[i].geom.width,
+			.height = out[i].geom.height,
+		}, 0);
 	}
 }
 
@@ -4244,13 +4321,17 @@ main(int argc, char *argv[])
 	char *startup_cmd = NULL;
 	int c;
 
-	while ((c = getopt(argc, argv, "s:hdv")) != -1) {
+	while ((c = getopt(argc, argv, "s:hdvS")) != -1) {
 		if (c == 's')
 			startup_cmd = optarg;
 		else if (c == 'd')
 			log_level = WLR_DEBUG;
 		else if (c == 'v')
 			die("arcwm " VERSION);
+		else if (c == 'S') {
+			arcwm_safe_mode = 1;
+			arcwm_effects_enabled = 0;
+		}
 		else
 			goto usage;
 	}

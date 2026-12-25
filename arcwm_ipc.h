@@ -1,5 +1,4 @@
-/* ArcWM IPC: a Unix socket answering read-only queries from arctl as JSON.
- * Included from dwl.c so that it can see the compositor's state. */
+/* ArcWM IPC: Unix socket serving JSON state queries and effects toggle to arctl. */
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -28,7 +27,7 @@ ipc_string(FILE *f, const char *s)
 static void
 ipc_clients(FILE *f)
 {
-	Client *c, *focused = focustop(selmon);
+	Client *c, *focused = selmon ? focustop(selmon) : NULL;
 	const char *sep = "";
 
 	fputc('[', f);
@@ -41,12 +40,14 @@ ipc_clients(FILE *f)
 		ipc_string(f, c->mon ? c->mon->wlr_output->name : "");
 		fprintf(f, ", \"tags\": %u, \"xwayland\": %s, \"floating\": %s, "
 				"\"fullscreen\": %s, \"focused\": %s, "
+				"\"background_max_fps\": %d, "
 				"\"x\": %d, \"y\": %d, \"width\": %d, \"height\": %d}",
 				(unsigned)c->tags,
 				client_is_x11(c) ? "true" : "false",
 				c->isfloating ? "true" : "false",
 				c->isfullscreen ? "true" : "false",
 				c == focused ? "true" : "false",
+				c->background_max_fps,
 				c->geom.x, c->geom.y, c->geom.width, c->geom.height);
 		sep = ",";
 	}
@@ -66,22 +67,45 @@ ipc_outputs(FILE *f)
 		ipc_string(f, o->name);
 		fprintf(f, ", \"enabled\": %s, \"width\": %d, \"height\": %d, "
 				"\"refresh_mhz\": %d, \"scale\": %.2f, "
-				"\"adaptive_sync\": %s, \"focused\": %s}",
+				"\"adaptive_sync\": %s, \"focused\": %s, "
+				"\"effects_enabled\": %s}",
 				o->enabled ? "true" : "false", o->width, o->height,
 				o->refresh, (double)o->scale,
 				o->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED
 					? "true" : "false",
-				m == selmon ? "true" : "false");
+				m == selmon ? "true" : "false",
+				arcwm_effects_enabled ? "true" : "false");
 		sep = ",";
 	}
 	fputs("\n]\n", f);
+}
+
+static void
+ipc_effects(FILE *f, const char *arg)
+{
+	if (!arg || !*arg || !strcmp(arg, "status")) {
+		/* query only */
+	} else if (!strcmp(arg, "off")) {
+		arcwm_effects_enabled = 0;
+		arcwm_apply_effects();
+	} else if (!strcmp(arg, "on")) {
+		arcwm_effects_enabled = 1;
+		arcwm_apply_effects();
+	} else if (!strcmp(arg, "toggle")) {
+		arcwm_effects_enabled = !arcwm_effects_enabled;
+		arcwm_apply_effects();
+	} else {
+		fputs("{\"error\": \"usage: effects [on|off|toggle|status]\"}\n", f);
+		return;
+	}
+	fprintf(f, "{\"effects\": %s}\n", arcwm_effects_enabled ? "true" : "false");
 }
 
 static int
 ipc_request(int fd, uint32_t mask, void *data)
 {
 	struct wl_event_source **source = data;
-	char cmd[64], *reply = NULL;
+	char cmd[64], *reply = NULL, *arg;
 	size_t len = 0;
 	ssize_t n = read(fd, cmd, sizeof(cmd) - 1);
 	FILE *f;
@@ -89,12 +113,19 @@ ipc_request(int fd, uint32_t mask, void *data)
 	if (n > 0 && (f = open_memstream(&reply, &len))) {
 		cmd[n] = '\0';
 		cmd[strcspn(cmd, "\n")] = '\0';
+		arg = strchr(cmd, ' ');
+		if (arg)
+			*arg++ = '\0';
 		if (!strcmp(cmd, "clients"))
 			ipc_clients(f);
 		else if (!strcmp(cmd, "outputs"))
 			ipc_outputs(f);
+		else if (!strcmp(cmd, "effects"))
+			ipc_effects(f, arg);
 		else if (!strcmp(cmd, "version"))
-			fprintf(f, "{\"version\": \"%s\"}\n", VERSION);
+			fprintf(f, "{\"version\": \"%s\", \"safe_mode\": %s, \"effects\": %s}\n",
+					VERSION, arcwm_safe_mode ? "true" : "false",
+					arcwm_effects_enabled ? "true" : "false");
 		else
 			fputs("{\"error\": \"unknown command\"}\n", f);
 		fclose(f);
@@ -111,7 +142,6 @@ ipc_request(int fd, uint32_t mask, void *data)
 static int
 ipc_accept(int fd, uint32_t mask, void *data)
 {
-	/* never let a stuck client stall the compositor */
 	struct timeval timeout = {.tv_usec = 100000};
 	struct wl_event_source **source;
 	int client = accept(fd, NULL, NULL);
