@@ -571,6 +571,7 @@ static ArcwmConfig arcwm_cfg;
 static char arcwm_config_path[512] = "";
 static int arcwm_config_loaded = 0;
 static int arcwm_effects_enabled = 1;
+static int arcwm_effects_override = -1; /* set by arctl, -1 follows config */
 static int arcwm_blur_enabled = 1;
 static int arcwm_shadows_enabled = 1;
 static int arcwm_smart_borders = 1;
@@ -3772,7 +3773,8 @@ arcwm_apply_effects(void)
 void
 arcwm_sync_runtime_from_cfg(void)
 {
-	arcwm_effects_enabled = arcwm_cfg.decoration_enabled;
+	arcwm_effects_enabled = arcwm_effects_override >= 0
+			? arcwm_effects_override : arcwm_cfg.decoration_enabled;
 	arcwm_blur_enabled = arcwm_cfg.blur;
 	arcwm_shadows_enabled = arcwm_cfg.shadows;
 	arcwm_smart_borders = arcwm_cfg.smart_borders;
@@ -3783,6 +3785,8 @@ arcwm_sync_runtime_from_cfg(void)
 	arcwm_background_render = arcwm_cfg.background_render;
 	arcwm_throttle_hidden_only = arcwm_cfg.throttle_hidden_only;
 	arcwm_direct_scanout = arcwm_cfg.direct_scanout;
+	scene->WLR_PRIVATE.direct_scanout = arcwm_direct_scanout
+			&& !getenv("WLR_SCENE_DISABLE_DIRECT_SCANOUT");
 	arcwm_tearing_enabled = arcwm_cfg.tearing;
 }
 

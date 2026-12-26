@@ -45,6 +45,10 @@ build() {
     XWAYLAND="-DXWAYLAND" XLIBS="xcb xcb-icccm"
 }
 
+check() {
+  make -C "$srcdir/arcwm" test
+}
+
 package() {
   cd "$srcdir/arcwm"
   install -Dm755 dwl "$pkgdir/usr/bin/arcwm"

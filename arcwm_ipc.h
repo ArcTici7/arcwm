@@ -155,17 +155,19 @@ ipc_effects(FILE *f, const char *arg)
 {
 	if (!arg || !*arg || !strcmp(arg, "status")) {
 		/* query only */
-	} else if (!strcmp(arg, "off")) {
-		arcwm_effects_enabled = 0;
-		arcwm_apply_effects();
-	} else if (!strcmp(arg, "on")) {
-		arcwm_effects_enabled = 1;
-		arcwm_apply_effects();
-	} else if (!strcmp(arg, "toggle")) {
-		arcwm_effects_enabled = !arcwm_effects_enabled;
+	} else if (!strcmp(arg, "off") || !strcmp(arg, "on")
+			|| !strcmp(arg, "toggle") || !strcmp(arg, "reset")) {
+		if (!strcmp(arg, "reset"))
+			arcwm_effects_override = -1;
+		else if (!strcmp(arg, "toggle"))
+			arcwm_effects_override = !arcwm_effects_enabled;
+		else
+			arcwm_effects_override = !strcmp(arg, "on");
+		arcwm_effects_enabled = arcwm_effects_override >= 0
+				? arcwm_effects_override : arcwm_cfg.decoration_enabled;
 		arcwm_apply_effects();
 	} else {
-		fputs("{\"error\": \"usage: effects [on|off|toggle|status]\"}\n", f);
+		fputs("{\"error\": \"usage: effects [on|off|reset|toggle|status]\"}\n", f);
 		return;
 	}
 	fprintf(f, "{\"effects\": %s}\n", arcwm_effects_enabled ? "true" : "false");
