@@ -22,6 +22,7 @@
 #define ARCWM_MAX_RULES 64
 #define ARCWM_MAX_INCLUDES 16
 #define ARCWM_MAX_INCLUDE_DEPTH 8
+#define ARCWM_MAX_OUTPUTS 8
 
 typedef enum {
 	ARCWM_VRR_OFF = 0,
@@ -51,6 +52,19 @@ typedef struct {
 } ArcwmWinRule;
 
 typedef struct {
+	char name[32];
+	int width, height;       /* 0 unset */
+	float refresh;           /* Hz, 0 unset */
+	bool has_position;
+	int x, y;
+	float scale;             /* 0 unset */
+	int adaptive_sync;       /* -1 unset, else ArcwmVrrMode */
+} ArcwmOutput;
+
+typedef struct {
+	ArcwmOutput outputs[ARCWM_MAX_OUTPUTS];
+	size_t output_count;
+	int warnings;
 	/* [decoration] */
 	bool decoration_enabled;
 	bool blur;
@@ -187,172 +201,360 @@ arcwm_init_rule(ArcwmWinRule *r)
 	r->opacity = -1.0f;
 }
 
-/* Parse a TOML buffer directly into cfg. Returns 0 on success, -1 on syntax error. */
+/* File being parsed, for messages */
+static const char *arcwm_config_file = "config";
+
+#define ARCWM_WARN(cfg, line, ...) do { \
+	fprintf(stderr, "arcwm: %s:%d: warning: ", arcwm_config_file, (line)); \
+	fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); (cfg)->warnings++; \
+} while (0)
+
+static inline bool
+arcwm_get_int(const char *v, int *out)
+{
+	char *end;
+	long n = strtol(v, &end, 10);
+	if (end == v || *end || n < -100000 || n > 100000)
+		return false;
+	*out = (int)n;
+	return true;
+}
+
+static inline bool
+arcwm_get_float(const char *v, float *out)
+{
+	char *end;
+	float f = strtof(v, &end);
+	if (end == v || *end)
+		return false;
+	*out = f;
+	return true;
+}
+
+static inline bool
+arcwm_get_string(const char *v, char *dst, size_t size)
+{
+	size_t len = strlen(v);
+	if (len < 2 || v[0] != '"' || v[len - 1] != '"')
+		return false;
+	arcwm_unquote(v, dst, size);
+	return true;
+}
+
+static inline bool
+arcwm_get_vrr(const char *v, int *out)
+{
+	if (!strcmp(v, "\"on\""))
+		*out = ARCWM_VRR_ON;
+	else if (!strcmp(v, "\"off\""))
+		*out = ARCWM_VRR_OFF;
+	else if (!strcmp(v, "\"fullscreen\""))
+		*out = ARCWM_VRR_FULLSCREEN;
+	else
+		return false;
+	return true;
+}
+
+/* 1 = applied, 0 = unknown key, -1 = bad value */
+static inline int
+arcwm_set_rule(ArcwmConfig *cfg, ArcwmWinRule *r, const char *k, const char *v, int line)
+{
+	bool b = false;
+	int *flag = NULL;
+	const char *later = NULL;
+
+	if (!strcmp(k, "app_id"))
+		return arcwm_get_string(v, r->app_id, sizeof(r->app_id)) ? 1 : -1;
+	if (!strcmp(k, "title"))
+		return arcwm_get_string(v, r->title, sizeof(r->title)) ? 1 : -1;
+	if (!strcmp(k, "monitor"))
+		return arcwm_get_string(v, r->monitor, sizeof(r->monitor)) ? 1 : -1;
+	if (!strcmp(k, "workspace"))
+		return arcwm_get_int(v, &r->workspace) ? 1 : -1;
+	if (!strcmp(k, "width"))
+		return arcwm_get_int(v, &r->width) ? 1 : -1;
+	if (!strcmp(k, "height"))
+		return arcwm_get_int(v, &r->height) ? 1 : -1;
+	if (!strcmp(k, "background_max_fps"))
+		return arcwm_get_int(v, &r->background_max_fps) ? 1 : -1;
+	if (!strcmp(k, "content_type")) {
+		ARCWM_WARN(cfg, line, "\"%s\" is not implemented yet", k);
+		return arcwm_get_string(v, r->content_type, sizeof(r->content_type)) ? 1 : -1;
+	}
+	if (!strcmp(k, "opacity")) {
+		ARCWM_WARN(cfg, line, "\"%s\" is not implemented yet", k);
+		return arcwm_get_float(v, &r->opacity) ? 1 : -1;
+	}
+	if (!strcmp(k, "adaptive_sync")) {
+		ARCWM_WARN(cfg, line, "\"%s\" is not implemented yet", k);
+		return arcwm_get_vrr(v, &r->adaptive_sync) ? 1 : -1;
+	}
+
+	if (!strcmp(k, "floating"))
+		flag = &r->floating;
+	else if (!strcmp(k, "tearing"))
+		flag = &r->tearing;
+	else if (!strcmp(k, "fullscreen"))
+		later = k, flag = &r->fullscreen;
+	else if (!strcmp(k, "maximize"))
+		later = k, flag = &r->maximize;
+	else if (!strcmp(k, "csd"))
+		later = k, flag = &r->csd;
+	else if (!strcmp(k, "overlay"))
+		later = k, flag = &r->overlay;
+	else if (!strcmp(k, "confine_pointer"))
+		later = k, flag = &r->confine_pointer;
+	else if (!strcmp(k, "keep_aspect_ratio"))
+		later = k, flag = &r->keep_aspect_ratio;
+	else
+		return 0;
+	if (!arcwm_parse_bool(v, &b))
+		return -1;
+	*flag = b;
+	if (later)
+		ARCWM_WARN(cfg, line, "\"%s\" is not implemented yet", later);
+	return 1;
+}
+
+/* match = { app_id = "x", title = "y" } */
+static inline int
+arcwm_set_match(ArcwmConfig *cfg, ArcwmWinRule *r, char *v, int line)
+{
+	size_t len = strlen(v);
+	char *p, *q, *eq, *key;
+	bool quoted = false;
+
+	if (len < 2 || v[0] != '{' || v[len - 1] != '}')
+		return -1;
+	v[len - 1] = '\0';
+	for (p = q = v + 1; ; q++) {
+		char ch = *q;
+		if (ch == '"')
+			quoted = !quoted;
+		if (ch && (ch != ',' || quoted))
+			continue;
+		*q = '\0';
+		if (*arcwm_trim(p)) {
+			if (!(eq = strchr(p, '=')))
+				return -1;
+			*eq = '\0';
+			key = arcwm_trim(p);
+			if (strcmp(key, "app_id") && strcmp(key, "title"))
+				ARCWM_WARN(cfg, line, "cannot match on \"%s\"", key);
+			else if (arcwm_set_rule(cfg, r, key, arcwm_trim(eq + 1), line) != 1)
+				return -1;
+		}
+		if (!ch)
+			return 1;
+		p = q + 1;
+	}
+}
+
+static inline int
+arcwm_set_output(ArcwmOutput *o, const char *k, const char *v)
+{
+	if (!strcmp(k, "mode")) {
+		char mode[32];
+		int used = 0;
+		if (!arcwm_get_string(v, mode, sizeof(mode))
+				|| sscanf(mode, "%dx%d%n", &o->width, &o->height, &used) != 2
+				|| o->width <= 0 || o->height <= 0)
+			return -1;
+		if (mode[used] == '@')
+			return arcwm_get_float(mode + used + 1, &o->refresh) ? 1 : -1;
+		return mode[used] ? -1 : 1;
+	}
+	if (!strcmp(k, "position")) {
+		int used = 0;
+		if (sscanf(v, "[ %d , %d ]%n", &o->x, &o->y, &used) != 2 || !used || v[used])
+			return -1;
+		o->has_position = true;
+		return 1;
+	}
+	if (!strcmp(k, "scale"))
+		return arcwm_get_float(v, &o->scale) && o->scale > 0 ? 1 : -1;
+	if (!strcmp(k, "adaptive_sync"))
+		return arcwm_get_vrr(v, &o->adaptive_sync) ? 1 : -1;
+	return 0;
+}
+
+static inline int
+arcwm_set_bool(const char *v, bool *out)
+{
+	return arcwm_parse_bool(v, out) ? 1 : -1;
+}
+
+static inline int
+arcwm_set_int(const char *v, int *out)
+{
+	return arcwm_get_int(v, out) && *out >= 0 ? 1 : -1;
+}
+
+static inline int
+arcwm_set_general(ArcwmConfig *cfg, const char *s, const char *k, const char *v, int line)
+{
+	if (!strcmp(s, "decoration")) {
+		if (!strcmp(k, "enabled")) return arcwm_set_bool(v, &cfg->decoration_enabled);
+		if (!strcmp(k, "blur")) return arcwm_set_bool(v, &cfg->blur);
+		if (!strcmp(k, "shadows")) return arcwm_set_bool(v, &cfg->shadows);
+		if (!strcmp(k, "smart_borders")) return arcwm_set_bool(v, &cfg->smart_borders);
+		if (!strcmp(k, "corner_radius")) return arcwm_set_int(v, &cfg->corner_radius);
+		if (!strcmp(k, "border_px")) return arcwm_set_int(v, &cfg->border_px);
+		if (!strcmp(k, "gaps_in")) return arcwm_set_int(v, &cfg->gaps_in);
+		if (!strcmp(k, "gaps_out")) return arcwm_set_int(v, &cfg->gaps_out);
+		return 0;
+	}
+	if (!strcmp(s, "general") || !strcmp(s, "misc")) {
+		if (!strcmp(k, "tearing")) return arcwm_set_bool(v, &cfg->tearing);
+		if (!strcmp(k, "direct_scanout")) return arcwm_set_bool(v, &cfg->direct_scanout);
+		if (!strcmp(k, "background_render")) return arcwm_set_bool(v, &cfg->background_render);
+		if (!strcmp(k, "logs")) {
+			ARCWM_WARN(cfg, line, "\"%s\" is not implemented yet", k);
+			return arcwm_set_bool(v, &cfg->logs);
+		}
+		if (!strcmp(k, "background_max_fps_mode")) {
+			if (strcmp(v, "\"hidden\"") && strcmp(v, "\"unfocused\""))
+				return -1;
+			cfg->throttle_hidden_only = !strcmp(v, "\"hidden\"");
+			return 1;
+		}
+		return 0;
+	}
+	if (!strcmp(s, "animations") && !strcmp(k, "enabled")) {
+		ARCWM_WARN(cfg, line, "animations are not implemented yet");
+		return arcwm_set_bool(v, &cfg->animations_enabled);
+	}
+	if (!strcmp(s, "xwayland")) {
+		if (!strcmp(k, "scaling")) {
+			ARCWM_WARN(cfg, line, "\"%s\" is not implemented yet", k);
+			return arcwm_set_bool(v, &cfg->xwayland_scaling);
+		}
+		if (!strcmp(k, "primary_monitor")) {
+			ARCWM_WARN(cfg, line, "\"%s\" is not implemented yet", k);
+			return arcwm_get_string(v, cfg->xwayland_primary,
+					sizeof(cfg->xwayland_primary)) ? 1 : -1;
+		}
+	}
+	return 0;
+}
+
+/* Parse a TOML buffer into cfg. Unknown keys warn; syntax errors and bad
+ * values return -1 so that the caller keeps the last good config. */
 static inline int
 arcwm_config_parse_string(ArcwmConfig *cfg, const char *text,
 		char out_includes[][256], size_t *out_include_count, size_t max_includes)
 {
 	char section[64] = "";
-	char *copy = strdup(text);
-	char *save = NULL;
-	char *line;
+	char *copy = strdup(text), *next, *line;
+	ArcwmWinRule *rule = NULL;
+	ArcwmOutput *output = NULL;
+	int ln = 0, rc = 0;
 
 	if (!copy)
 		return -1;
 
-	for (line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-		char *t;
-		char *eq;
-		char *key;
-		char *val;
-		bool b = false;
+	for (line = copy; line && rc >= 0; line = next) {
+		char *t, *eq, *key, *val;
 
+		if ((next = strchr(line, '\n')))
+			*next++ = '\0';
+		ln++;
 		arcwm_strip_comment(line);
 		t = arcwm_trim(line);
 		if (*t == '\0')
 			continue;
 
-		if (!strcmp(t, "[[rules]]")) {
-			if (cfg->rule_count >= ARCWM_MAX_RULES) {
-				free(copy);
-				return -1;
-			}
-			arcwm_init_rule(&cfg->rules[cfg->rule_count++]);
-			strcpy(section, "rules");
-			continue;
-		}
 		if (t[0] == '[') {
-			char *end = strchr(t, ']');
-			if (!end) {
-				free(copy);
-				return -1;
+			size_t len = strlen(t);
+			rule = NULL;
+			output = NULL;
+			if (!strcmp(t, "[[window_rule]]") || !strcmp(t, "[[rules]]")) {
+				if (cfg->rule_count >= ARCWM_MAX_RULES) {
+					rc = -1;
+					break;
+				}
+				rule = &cfg->rules[cfg->rule_count++];
+				arcwm_init_rule(rule);
+				strcpy(section, "window_rule");
+				continue;
 			}
-			*end = '\0';
-			strncpy(section, arcwm_trim(t + 1), sizeof(section) - 1);
-			section[sizeof(section) - 1] = '\0';
+			if (t[len - 1] != ']') {
+				rc = -1;
+				break;
+			}
+			t[len - 1] = '\0';
+			snprintf(section, sizeof(section), "%s", arcwm_trim(t + 1));
+			if (!strncmp(section, "output.", 7)) {
+				if (cfg->output_count >= ARCWM_MAX_OUTPUTS) {
+					rc = -1;
+					break;
+				}
+				output = &cfg->outputs[cfg->output_count];
+				memset(output, 0, sizeof(*output));
+				output->adaptive_sync = -1;
+				if (!arcwm_get_string(section + 7, output->name, sizeof(output->name))) {
+					rc = -1;
+					break;
+				}
+				cfg->output_count++;
+			} else if (strcmp(section, "general") && strcmp(section, "misc")
+					&& strcmp(section, "decoration") && strcmp(section, "animations")
+					&& strcmp(section, "xwayland")) {
+				ARCWM_WARN(cfg, ln, "unknown section \"%s\"", section);
+				strcpy(section, "?");
+			}
 			continue;
 		}
 
-		eq = strchr(t, '=');
-		if (!eq) {
-			free(copy);
-			return -1;
+		if (!(eq = strchr(t, '='))) {
+			rc = -1;
+			break;
 		}
 		*eq = '\0';
 		key = arcwm_trim(t);
 		val = arcwm_trim(eq + 1);
 
-		if (section[0] == '\0' && !strcmp(key, "include") && val[0] == '[') {
-			char *p = val + 1;
-			while (*p && *p != ']') {
-				char *q;
-				while (*p && (isspace((unsigned char)*p) || *p == ','))
-					p++;
-				if (*p != '"')
+		if (section[0] == '\0' && !strcmp(key, "include")) {
+			char *p, *q;
+			size_t len = strlen(val);
+			if (len < 2 || val[0] != '[' || val[len - 1] != ']') {
+				rc = -1;
+				break;
+			}
+			for (p = strchr(val, '"'); p; p = strchr(q + 1, '"')) {
+				if (!(q = strchr(p + 1, '"'))) {
+					rc = -1;
 					break;
-				p++;
-				q = strchr(p, '"');
-				if (!q)
-					break;
-				if (out_includes && out_include_count && *out_include_count < max_includes) {
-					size_t n = (size_t)(q - p);
-					if (n > 255)
-						n = 255;
-					memcpy(out_includes[*out_include_count], p, n);
-					out_includes[*out_include_count][n] = '\0';
-					(*out_include_count)++;
 				}
-				p = q + 1;
+				if (out_includes && out_include_count && *out_include_count < max_includes)
+					snprintf(out_includes[(*out_include_count)++], 256, "%.*s",
+							(int)(q - p - 1), p + 1);
 			}
-		} else if (!strcmp(section, "decoration")) {
-			if (!strcmp(key, "enabled") && arcwm_parse_bool(val, &b))
-				cfg->decoration_enabled = b;
-			else if (!strcmp(key, "blur") && arcwm_parse_bool(val, &b))
-				cfg->blur = b;
-			else if (!strcmp(key, "shadows") && arcwm_parse_bool(val, &b))
-				cfg->shadows = b;
-			else if (!strcmp(key, "smart_borders") && arcwm_parse_bool(val, &b))
-				cfg->smart_borders = b;
-			else if (!strcmp(key, "corner_radius"))
-				cfg->corner_radius = atoi(val);
-			else if (!strcmp(key, "border_px"))
-				cfg->border_px = atoi(val);
-			else if (!strcmp(key, "gaps_in"))
-				cfg->gaps_in = atoi(val);
-			else if (!strcmp(key, "gaps_out"))
-				cfg->gaps_out = atoi(val);
-		} else if (!strcmp(section, "animations")) {
-			if (!strcmp(key, "enabled") && arcwm_parse_bool(val, &b))
-				cfg->animations_enabled = b;
-		} else if (!strcmp(section, "misc")) {
-			if (!strcmp(key, "background_render") && arcwm_parse_bool(val, &b))
-				cfg->background_render = b;
-			else if (!strcmp(key, "background_max_fps_mode")) {
-				char buf[32];
-				arcwm_unquote(val, buf, sizeof(buf));
-				cfg->throttle_hidden_only = strcmp(buf, "unfocused") != 0;
-			} else if (!strcmp(key, "logs") && arcwm_parse_bool(val, &b))
-				cfg->logs = b;
-			else if (!strcmp(key, "tearing") && arcwm_parse_bool(val, &b))
-				cfg->tearing = b;
-			else if (!strcmp(key, "direct_scanout") && arcwm_parse_bool(val, &b))
-				cfg->direct_scanout = b;
-		} else if (!strcmp(section, "xwayland")) {
-			if (!strcmp(key, "scaling") && arcwm_parse_bool(val, &b))
-				cfg->xwayland_scaling = b;
-			else if (!strcmp(key, "primary_monitor"))
-				arcwm_unquote(val, cfg->xwayland_primary, sizeof(cfg->xwayland_primary));
-		} else if (!strcmp(section, "rules") && cfg->rule_count > 0) {
-			ArcwmWinRule *r = &cfg->rules[cfg->rule_count - 1];
-			if (!strcmp(key, "app_id"))
-				arcwm_unquote(val, r->app_id, sizeof(r->app_id));
-			else if (!strcmp(key, "title"))
-				arcwm_unquote(val, r->title, sizeof(r->title));
-			else if (!strcmp(key, "monitor"))
-				arcwm_unquote(val, r->monitor, sizeof(r->monitor));
-			else if (!strcmp(key, "content_type"))
-				arcwm_unquote(val, r->content_type, sizeof(r->content_type));
-			else if (!strcmp(key, "workspace"))
-				r->workspace = atoi(val);
-			else if (!strcmp(key, "width"))
-				r->width = atoi(val);
-			else if (!strcmp(key, "height"))
-				r->height = atoi(val);
-			else if (!strcmp(key, "background_max_fps"))
-				r->background_max_fps = atoi(val);
-			else if (!strcmp(key, "opacity"))
-				r->opacity = strtof(val, NULL);
-			else if (!strcmp(key, "floating") && arcwm_parse_bool(val, &b))
-				r->floating = b;
-			else if (!strcmp(key, "fullscreen") && arcwm_parse_bool(val, &b))
-				r->fullscreen = b;
-			else if (!strcmp(key, "maximize") && arcwm_parse_bool(val, &b))
-				r->maximize = b;
-			else if (!strcmp(key, "tearing") && arcwm_parse_bool(val, &b))
-				r->tearing = b;
-			else if (!strcmp(key, "csd") && arcwm_parse_bool(val, &b))
-				r->csd = b;
-			else if (!strcmp(key, "overlay") && arcwm_parse_bool(val, &b))
-				r->overlay = b;
-			else if (!strcmp(key, "confine_pointer") && arcwm_parse_bool(val, &b))
-				r->confine_pointer = b;
-			else if (!strcmp(key, "keep_aspect_ratio") && arcwm_parse_bool(val, &b))
-				r->keep_aspect_ratio = b;
-			else if (!strcmp(key, "adaptive_sync")) {
-				char buf[32];
-				arcwm_unquote(val, buf, sizeof(buf));
-				if (!strcmp(buf, "on"))
-					r->adaptive_sync = ARCWM_VRR_ON;
-				else if (!strcmp(buf, "fullscreen"))
-					r->adaptive_sync = ARCWM_VRR_FULLSCREEN;
-				else
-					r->adaptive_sync = ARCWM_VRR_OFF;
-			}
+			continue;
 		}
-	}
+		if (!strcmp(section, "?"))
+			continue;
 
+		if (rule)
+			rc = !strcmp(key, "match") ? arcwm_set_match(cfg, rule, val, ln)
+					: arcwm_set_rule(cfg, rule, key, val, ln);
+		else if (output) {
+			rc = arcwm_set_output(output, key, val);
+			if (rc == 1 && output->adaptive_sync == ARCWM_VRR_FULLSCREEN
+					&& !strcmp(key, "adaptive_sync"))
+				ARCWM_WARN(cfg, ln, "\"fullscreen\" adaptive sync is not implemented yet");
+		} else
+			rc = arcwm_set_general(cfg, section, key, val, ln);
+		if (rc == 0)
+			ARCWM_WARN(cfg, ln, "unknown key \"%s\"", key);
+		else if (rc < 0)
+			fprintf(stderr, "arcwm: %s:%d: error: bad value for \"%s\"\n",
+					arcwm_config_file, ln, key);
+	}
+	if (rc < 0 && line)
+		fprintf(stderr, "arcwm: %s:%d: config rejected\n", arcwm_config_file, ln);
 	free(copy);
-	return 0;
+	return rc < 0 ? -1 : 0;
 }
 
 static inline int
@@ -396,6 +598,7 @@ arcwm_config_load_file_rec(ArcwmConfig *cfg, const char *path,
 	fclose(fp);
 	buf[rd] = '\0';
 
+	arcwm_config_file = path;
 	rc = arcwm_config_parse_string(cfg, buf, includes, &inc_count, ARCWM_MAX_INCLUDES);
 	free(buf);
 	if (rc != 0)

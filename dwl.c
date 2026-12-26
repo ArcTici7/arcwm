@@ -586,6 +586,7 @@ static int arcwm_tearing_enabled = 0;
 static int arcwm_safe_mode = 0;
 static struct wl_event_source *arcwm_sighup_source;
 static void arcwm_apply_effects(void);
+static void arcwm_output_state(struct wlr_output *o, struct wlr_output_state *state, int *x, int *y);
 static void arcwm_sync_runtime_from_cfg(void);
 static void arcwm_load_config(int reload);
 static int arcwm_handle_sighup(int signal_number, void *data);
@@ -1470,6 +1471,8 @@ createmon(struct wl_listener *listener, void *data)
 	 * monitor supports only a specific set of modes. We just pick the
 	 * monitor's preferred mode; a more sophisticated compositor would let
 	 * the user configure it. */
+	arcwm_output_state(wlr_output, &state, &m->m.x, &m->m.y);
+
 	/* Set up event listeners */
 	LISTEN(&wlr_output->events.frame, &m->frame, rendermon);
 	LISTEN(&wlr_output->events.destroy, &m->destroy, cleanupmon);
@@ -3790,6 +3793,53 @@ arcwm_sync_runtime_from_cfg(void)
 	arcwm_tearing_enabled = arcwm_cfg.tearing;
 }
 
+/* Add the [output."NAME"] settings for an output to a pending state */
+void
+arcwm_output_state(struct wlr_output *o, struct wlr_output_state *state, int *x, int *y)
+{
+	const ArcwmOutput *out;
+	struct wlr_output_mode *mode, *best;
+	size_t i;
+	int want, diff, best_diff;
+
+	for (i = 0; i < arcwm_cfg.output_count; i++) {
+		out = &arcwm_cfg.outputs[i];
+		if (strcmp(out->name, o->name))
+			continue;
+		if (out->width) {
+			best = NULL;
+			best_diff = 0;
+			want = (int)(out->refresh * 1000.0f);
+			wl_list_for_each(mode, &o->modes, link) {
+				if (mode->width != out->width || mode->height != out->height)
+					continue;
+				/* without a refresh rate, take the highest */
+				diff = want ? abs(mode->refresh - want) : -mode->refresh;
+				if (!best || diff < best_diff) {
+					best = mode;
+					best_diff = diff;
+				}
+			}
+			if (best)
+				wlr_output_state_set_mode(state, best);
+			else if (wl_list_empty(&o->modes))
+				wlr_output_state_set_custom_mode(state, out->width, out->height, want);
+			else
+				wlr_log(WLR_ERROR, "%s has no %dx%d mode", o->name,
+						out->width, out->height);
+		}
+		if (out->scale > 0)
+			wlr_output_state_set_scale(state, out->scale);
+		if (out->adaptive_sync == ARCWM_VRR_ON || out->adaptive_sync == ARCWM_VRR_OFF)
+			wlr_output_state_set_adaptive_sync_enabled(state,
+					out->adaptive_sync == ARCWM_VRR_ON);
+		if (out->has_position) {
+			*x = out->x;
+			*y = out->y;
+		}
+	}
+}
+
 void
 arcwm_load_config(int reload)
 {
@@ -3813,6 +3863,13 @@ arcwm_load_config(int reload)
 		arcwm_config_loaded = 1;
 		arcwm_sync_runtime_from_cfg();
 	} else if (!reload) {
+		/* never start from a half-parsed config */
+		arcwm_config_defaults(&next);
+		next.border_px = (int)borderpx;
+		next.smart_borders = smartborders;
+		next.corner_radius = corner_radius;
+		next.gaps_in = gaps_in;
+		next.gaps_out = gaps_out;
 		arcwm_cfg = next;
 		arcwm_config_loaded = 0;
 		arcwm_sync_runtime_from_cfg();
@@ -3840,6 +3897,20 @@ arcwm_load_config(int reload)
 			}
 		}
 		arcwm_apply_effects();
+		wl_list_for_each(m, &mons, link) {
+			struct wlr_output_state state;
+			int x = -1, y = -1;
+			if (!m->wlr_output->enabled)
+				continue;
+			wlr_output_state_init(&state);
+			arcwm_output_state(m->wlr_output, &state, &x, &y);
+			if (state.committed && !wlr_output_commit_state(m->wlr_output, &state))
+				wlr_log(WLR_ERROR, "%s rejected its settings", m->wlr_output->name);
+			wlr_output_state_finish(&state);
+			if (x != -1 || y != -1)
+				wlr_output_layout_add(output_layout, m->wlr_output, x, y);
+		}
+		updatemons(NULL, NULL);
 		wl_list_for_each(m, &mons, link)
 			arrange(m);
 	}
@@ -4537,13 +4608,24 @@ main(int argc, char *argv[])
 	char *startup_cmd = NULL;
 	int c;
 
-	while ((c = getopt(argc, argv, "s:hdvS")) != -1) {
+	while ((c = getopt(argc, argv, "s:hdvSC")) != -1) {
 		if (c == 's')
 			startup_cmd = optarg;
 		else if (c == 'd')
 			log_level = WLR_DEBUG;
 		else if (c == 'v')
 			die("arcwm " VERSION);
+		else if (c == 'C') {
+			static ArcwmConfig check;
+			char path[512];
+			arcwm_config_defaults(&check);
+			if (arcwm_config_default_path(path, sizeof(path)))
+				die("arcwm: cannot find the config path");
+			if (arcwm_config_load_file(&check, path))
+				die("arcwm: %s: config is invalid or unreadable", path);
+			printf("%s: ok, %d warning(s)\n", path, check.warnings);
+			return EXIT_SUCCESS;
+		}
 		else if (c == 'S') {
 			arcwm_safe_mode = 1;
 			arcwm_effects_enabled = 0;
@@ -4563,5 +4645,5 @@ main(int argc, char *argv[])
 	return EXIT_SUCCESS;
 
 usage:
-	die("Usage: %s [-v] [-d] [-s startup command]", argv[0]);
+	die("Usage: %s [-v] [-d] [-S] [-C] [-s startup command]", argv[0]);
 }
