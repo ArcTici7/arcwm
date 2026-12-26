@@ -174,4 +174,44 @@ arcwm_dwindle_layout(ArcwmRect work_area, const ArcwmDwindleConfig *cfg,
 	return written;
 }
 
+/* Compute shrunk floating geometry when dragging a tiled window out.
+ * Replicates Hyprland/MangoWM drag-to-float: shrinks to ~62% of tiled size
+ * (clamped to readable bounds), centers horizontally under cursor, and clamps
+ * inside work_area so the window never vanishes off-screen. */
+static inline ArcwmRect
+arcwm_drag_float_geom(ArcwmRect orig, ArcwmRect work_area, int cursor_x, int cursor_y)
+{
+	ArcwmRect out;
+	int w = (orig.width * 62) / 100;
+	int h = (orig.height * 62) / 100;
+	int min_w = work_area.width < 320 ? work_area.width : 320;
+	int min_h = work_area.height < 200 ? work_area.height : 200;
+	int max_w = work_area.width < 960 ? work_area.width : 960;
+	int max_h = work_area.height < 640 ? work_area.height : 640;
+
+	if (w < min_w)
+		w = min_w;
+	if (h < min_h)
+		h = min_h;
+	if (w > max_w)
+		w = max_w;
+	if (h > max_h)
+		h = max_h;
+
+	out.width = w;
+	out.height = h;
+	out.x = cursor_x - w / 2;
+	out.y = cursor_y - h / 4;
+
+	if (out.x < work_area.x)
+		out.x = work_area.x;
+	if (out.y < work_area.y)
+		out.y = work_area.y;
+	if (out.x + out.width > work_area.x + work_area.width)
+		out.x = work_area.x + work_area.width - out.width;
+	if (out.y + out.height > work_area.y + work_area.height)
+		out.y = work_area.y + work_area.height - out.height;
+	return out;
+}
+
 #endif /* ARCWM_DWINDLE_H */

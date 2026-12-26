@@ -165,12 +165,34 @@ static void test_include_cycle_detection(void) {
 	printf("[PASS] include_cycle_detection (caught A->B->A)\n");
 }
 
+static void test_drag_float_and_rule_matching(void) {
+	ArcwmRect orig = {10, 10, 946, 1060};
+	ArcwmRect area = {0, 0, 1920, 1080};
+	ArcwmRect shrunk = arcwm_drag_float_geom(orig, area, 400, 300);
+	ArcwmWinRule r;
+
+	assert(shrunk.width == 586 && shrunk.height == 640);
+	assert(shrunk.x >= 0 && shrunk.y >= 0);
+	assert(shrunk.x + shrunk.width <= area.width);
+	assert(shrunk.y + shrunk.height <= area.height);
+
+	memset(&r, 0, sizeof(r));
+	strcpy(r.app_id, "steam_app_");
+	assert(arcwm_rule_matches(&r, "steam_app_730", "Counter-Strike 2"));
+	assert(!arcwm_rule_matches(&r, "foot", "zsh"));
+	strcpy(r.title, "Counter-Strike");
+	assert(arcwm_rule_matches(&r, "steam_app_730", "Counter-Strike 2"));
+	assert(!arcwm_rule_matches(&r, "steam_app_730", "Terraria"));
+	printf("[PASS] drag_float_and_rule_matching (clamp, shrink, substring match)\n");
+}
+
 int main(void) {
 	test_smart_borders();
 	test_dwindle_single_and_split();
 	test_throttle_deadline_math();
 	test_config_parser_and_includes();
 	test_include_cycle_detection();
-	printf("\nAll 5 ArcWM headless C test suites passed.\n");
+	test_drag_float_and_rule_matching();
+	printf("\nAll 6 ArcWM headless C test suites passed.\n");
 	return 0;
 }

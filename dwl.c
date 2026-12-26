@@ -165,7 +165,7 @@ typedef struct {
 	unsigned int bw;
 	uint32_t tags;
 	int isfloating, isurgent, isfullscreen;
-	int background_max_fps, split_flipped;
+	int background_max_fps, split_flipped, tearing_rule, adaptive_sync_rule;
 	float split_ratio;
 } Client;
 
@@ -403,6 +403,7 @@ static void startdrag(struct wl_listener *listener, void *data);
 static void tag(const Arg *arg);
 static void tagmon(const Arg *arg);
 static void dwindle(Monitor *m);
+static void reloadconfig(const Arg *arg);
 static void tile(Monitor *m);
 static void togglebar(const Arg *arg);
 static void togglefloating(const Arg *arg);
@@ -555,10 +556,27 @@ static struct wlr_xwayland *xwayland;
 #include "ime.h"
 #include "arcwm_dwindle.h"
 #include "arcwm_config.h"
+static ArcwmConfig arcwm_cfg;
+static char arcwm_config_path[512] = "";
+static int arcwm_config_loaded = 0;
 static int arcwm_effects_enabled = 1;
+static int arcwm_blur_enabled = 1;
+static int arcwm_shadows_enabled = 1;
+static int arcwm_smart_borders = 1;
+static int arcwm_corner_radius_val = 8;
+static int arcwm_border_px_val = 2;
+static int arcwm_gaps_in_val = 6;
+static int arcwm_gaps_out_val = 10;
+static int arcwm_background_render = 0;
 static int arcwm_throttle_hidden_only = 1;
+static int arcwm_direct_scanout = 1;
+static int arcwm_tearing_enabled = 0;
 static int arcwm_safe_mode = 0;
+static struct wl_event_source *arcwm_sighup_source;
 static void arcwm_apply_effects(void);
+static void arcwm_sync_runtime_from_cfg(void);
+static void arcwm_load_config(int reload);
+static int arcwm_handle_sighup(int signal_number, void *data);
 #include "arcwm_throttle.h"
 #include "arcwm_ipc.h"
 
@@ -626,7 +644,7 @@ applygeom(Client *c)
 			.area = { c->bw, c->bw, c->geom.width - 2 * c->bw, c->geom.height - 2 * c->bw },
 			.corners = corner_radii_all(radius) });
 
-	wlr_scene_node_set_enabled(&c->shadow->node, arcwm_effects_enabled && shadow_sigma && !c->isfullscreen);
+	wlr_scene_node_set_enabled(&c->shadow->node, arcwm_effects_enabled && arcwm_shadows_enabled && shadow_sigma && !c->isfullscreen);
 	wlr_scene_shadow_set_size(c->shadow, c->geom.width + 2 * shadow_sigma,
 			c->geom.height + 2 * shadow_sigma);
 	wlr_scene_shadow_set_corner_radius(c->shadow, outer);
@@ -636,7 +654,7 @@ applygeom(Client *c)
 			.corners = corner_radii_all(outer) });
 
 	/* The fullscreen background hides what's behind fullscreen windows */
-	wlr_scene_node_set_enabled(&c->blur->node, arcwm_effects_enabled && blur_data.num_passes && !c->isfullscreen);
+	wlr_scene_node_set_enabled(&c->blur->node, arcwm_effects_enabled && arcwm_blur_enabled && blur_data.num_passes && !c->isfullscreen);
 	wlr_scene_node_set_position(&c->blur->node, c->bw, c->bw);
 	wlr_scene_blur_set_size(c->blur, c->geom.width - 2 * c->bw, c->geom.height - 2 * c->bw);
 	wlr_scene_blur_set_corner_radius(c->blur, radius);
@@ -676,6 +694,37 @@ applyrules(Client *c)
 		}
 	}
 
+	c->background_max_fps = 0;
+	c->tearing_rule = 0;
+	c->adaptive_sync_rule = -1;
+	if (!arcwm_safe_mode && arcwm_cfg.rule_count > 0) {
+		size_t ri;
+		for (ri = 0; ri < arcwm_cfg.rule_count; ri++) {
+			const ArcwmWinRule *tr = &arcwm_cfg.rules[ri];
+			if (!arcwm_rule_matches(tr, appid, title))
+				continue;
+			if (tr->floating >= 0)
+				c->isfloating = tr->floating;
+			if (tr->workspace >= 1 && tr->workspace <= TAGCOUNT)
+				newtags = 1u << (tr->workspace - 1);
+			if (tr->background_max_fps > 0)
+				c->background_max_fps = tr->background_max_fps;
+			if (tr->tearing >= 0)
+				c->tearing_rule = tr->tearing;
+			if (tr->adaptive_sync >= 0)
+				c->adaptive_sync_rule = tr->adaptive_sync;
+			if (tr->monitor[0] != '\0') {
+				wl_list_for_each(m, &mons, link) {
+					if (!strcmp(m->wlr_output->name, tr->monitor))
+						mon = m;
+				}
+			}
+			if (tr->width > 0 && tr->height > 0 && c->isfloating) {
+				c->geom.width = tr->width;
+				c->geom.height = tr->height;
+			}
+		}
+	}
 	c->isfloating |= client_is_float_type(c);
 	setmon(c, mon, newtags);
 }
@@ -692,7 +741,8 @@ arrange(Monitor *m)
 
 	wl_list_for_each(c, &clients, link) {
 		if (c->mon == m)
-			client_set_suspended(c, !VISIBLEON(c, m)
+			client_set_suspended(c, !arcwm_background_render
+					&& !VISIBLEON(c, m)
 					&& (!c->image_capture_source
 					|| wl_list_empty(&c->image_capture_source->resources)));
 	}
@@ -706,8 +756,9 @@ arrange(Monitor *m)
 		if (c->mon != m || !VISIBLEON(c, m) || c->isfullscreen
 				|| client_is_unmanaged(c))
 			continue;
-		bw = c->isfloating ? borderpx
-			: arcwm_smart_border_width(smartborders, borderpx, n,
+		bw = c->isfloating ? (unsigned int)arcwm_border_px_val
+			: arcwm_smart_border_width(arcwm_smart_borders,
+				(unsigned int)arcwm_border_px_val, n,
 				c->isfullscreen, 0);
 		if (c->bw == bw)
 			continue;
@@ -947,6 +998,10 @@ cleanup(void)
 	wlr_xwayland_destroy(xwayland);
 	xwayland = NULL;
 #endif
+	if (arcwm_sighup_source) {
+		wl_event_source_remove(arcwm_sighup_source);
+		arcwm_sighup_source = NULL;
+	}
 	arcwm_throttle_finish();
 	ipc_finish();
 	wl_display_destroy_clients(dpy);
@@ -1234,7 +1289,7 @@ cornerradius(Client *c)
 	if (!arcwm_effects_enabled || c->isfullscreen || (corner_radius_only_floating && !c->isfloating
 			&& c->mon && c->mon->lt[c->mon->sellt]->arrange))
 		return 0;
-	return corner_radius;
+	return arcwm_corner_radius_val;
 }
 
 void
@@ -2659,9 +2714,21 @@ moveresize(const Arg *arg)
 	if (!grabc || client_is_unmanaged(grabc) || grabc->isfullscreen || !grabc->mon)
 		return;
 
-	/* Float the window and tell motionnotify to grab it */
-	if (grabc->mon->lt[grabc->mon->sellt]->arrange)
+	/* Hyprland/MangoWM drag-to-float: shrink tiled window under cursor and reflow */
+	if (grabc->mon->lt[grabc->mon->sellt]->arrange) {
+		int was_floating = grabc->isfloating;
 		setfloating(grabc, 1);
+		if (!was_floating && arg->ui == CurMove) {
+			ArcwmRect orig = { grabc->geom.x, grabc->geom.y, grabc->geom.width, grabc->geom.height };
+			ArcwmRect area = { grabc->mon->w.x, grabc->mon->w.y, grabc->mon->w.width, grabc->mon->w.height };
+			ArcwmRect shrunk = arcwm_drag_float_geom(orig, area, (int)round(cursor->x), (int)round(cursor->y));
+			resize(grabc, (struct wlr_box){
+				.x = shrunk.x, .y = shrunk.y,
+				.width = shrunk.width, .height = shrunk.height,
+			}, 1);
+			arrange(grabc->mon);
+		}
+	}
 	switch (arg->ui) {
 	case CurMove:
 		beginmove(grabc);
@@ -3453,6 +3520,8 @@ setup(void)
 	text_input_manager = wlr_text_input_manager_v3_create(dpy);
 	input_method_relay = input_method_relay_create();
 
+	arcwm_load_config(0);
+	arcwm_sighup_source = wl_event_loop_add_signal(event_loop, SIGHUP, arcwm_handle_sighup, NULL);
 	wl_global_create(dpy, &zdwl_ipc_manager_v2_interface, 2, NULL, dwl_ipc_manager_bind);
 	arcwm_throttle_init();
 
@@ -3633,13 +3702,98 @@ arcwm_apply_effects(void)
 	wl_list_for_each(c, &clients, link) {
 		if (c->shadow)
 			wlr_scene_node_set_enabled(&c->shadow->node,
-				arcwm_effects_enabled && shadow_sigma && !c->isfullscreen);
+				arcwm_effects_enabled && arcwm_shadows_enabled && shadow_sigma && !c->isfullscreen);
 		if (c->blur)
 			wlr_scene_node_set_enabled(&c->blur->node,
-				arcwm_effects_enabled && blur_data.num_passes && !c->isfullscreen);
+				arcwm_effects_enabled && arcwm_blur_enabled && blur_data.num_passes && !c->isfullscreen);
 		if (c->mon)
 			resize(c, c->geom, 0);
 	}
+}
+
+void
+arcwm_sync_runtime_from_cfg(void)
+{
+	arcwm_effects_enabled = arcwm_cfg.decoration_enabled;
+	arcwm_blur_enabled = arcwm_cfg.blur;
+	arcwm_shadows_enabled = arcwm_cfg.shadows;
+	arcwm_smart_borders = arcwm_cfg.smart_borders;
+	arcwm_corner_radius_val = arcwm_cfg.corner_radius >= 0 ? arcwm_cfg.corner_radius : corner_radius;
+	arcwm_border_px_val = arcwm_cfg.border_px >= 0 ? arcwm_cfg.border_px : (int)borderpx;
+	arcwm_gaps_in_val = arcwm_cfg.gaps_in >= 0 ? arcwm_cfg.gaps_in : gaps_in;
+	arcwm_gaps_out_val = arcwm_cfg.gaps_out >= 0 ? arcwm_cfg.gaps_out : gaps_out;
+	arcwm_background_render = arcwm_cfg.background_render;
+	arcwm_throttle_hidden_only = arcwm_cfg.throttle_hidden_only;
+	arcwm_direct_scanout = arcwm_cfg.direct_scanout;
+	arcwm_tearing_enabled = arcwm_cfg.tearing;
+}
+
+void
+arcwm_load_config(int reload)
+{
+	ArcwmConfig next;
+	Monitor *m;
+	Client *c;
+	arcwm_config_defaults(&next);
+	next.border_px = (int)borderpx;
+	next.smart_borders = smartborders;
+	next.corner_radius = corner_radius;
+	next.gaps_in = gaps_in;
+	next.gaps_out = gaps_out;
+	if (arcwm_safe_mode) {
+		arcwm_config_safe_defaults(&next);
+		arcwm_cfg = next;
+		arcwm_config_loaded = 0;
+		arcwm_sync_runtime_from_cfg();
+	} else if (arcwm_config_default_path(arcwm_config_path, sizeof(arcwm_config_path)) == 0
+			&& arcwm_config_load_file(&next, arcwm_config_path) == 0) {
+		arcwm_cfg = next;
+		arcwm_config_loaded = 1;
+		arcwm_sync_runtime_from_cfg();
+	} else if (!reload) {
+		arcwm_cfg = next;
+		arcwm_config_loaded = 0;
+		arcwm_sync_runtime_from_cfg();
+	}
+	if (reload) {
+		wl_list_for_each(c, &clients, link) {
+			const char *appid = client_get_appid(c);
+			const char *title = client_get_title(c);
+			size_t ri;
+			c->background_max_fps = 0;
+			c->tearing_rule = 0;
+			c->adaptive_sync_rule = -1;
+			if (!arcwm_safe_mode) {
+				for (ri = 0; ri < arcwm_cfg.rule_count; ri++) {
+					const ArcwmWinRule *tr = &arcwm_cfg.rules[ri];
+					if (!arcwm_rule_matches(tr, appid, title))
+						continue;
+					if (tr->background_max_fps > 0)
+						c->background_max_fps = tr->background_max_fps;
+					if (tr->tearing >= 0)
+						c->tearing_rule = tr->tearing;
+					if (tr->adaptive_sync >= 0)
+						c->adaptive_sync_rule = tr->adaptive_sync;
+				}
+			}
+		}
+		arcwm_apply_effects();
+		wl_list_for_each(m, &mons, link)
+			arrange(m);
+	}
+}
+
+int
+arcwm_handle_sighup(int signal_number, void *data)
+{
+	arcwm_load_config(1);
+	return 0;
+}
+
+void
+reloadconfig(const Arg *arg)
+{
+	arcwm_load_config(1);
 }
 
 void
@@ -3651,10 +3805,10 @@ dwindle(Monitor *m)
 	Client *c;
 	size_t n = 0, placed, i;
 	ArcwmDwindleConfig cfg = {
-		.gaps_in = arcwm_safe_mode ? 0 : gaps_in,
-		.gaps_out = arcwm_safe_mode ? 0 : gaps_out,
-		.border_px = borderpx,
-		.smart_borders = smartborders,
+		.gaps_in = arcwm_safe_mode ? 0 : arcwm_gaps_in_val,
+		.gaps_out = arcwm_safe_mode ? 0 : arcwm_gaps_out_val,
+		.border_px = (unsigned int)arcwm_border_px_val,
+		.smart_borders = arcwm_smart_borders,
 		.default_ratio = 0.5f,
 	};
 	ArcwmRect area = { m->w.x, m->w.y, m->w.width, m->w.height };

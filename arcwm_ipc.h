@@ -40,6 +40,7 @@ ipc_clients(FILE *f)
 		ipc_string(f, c->mon ? c->mon->wlr_output->name : "");
 		fprintf(f, ", \"tags\": %u, \"xwayland\": %s, \"floating\": %s, "
 				"\"fullscreen\": %s, \"focused\": %s, "
+				"\"tearing_rule\": %s, \"adaptive_sync_rule\": %d, "
 				"\"background_max_fps\": %d, "
 				"\"x\": %d, \"y\": %d, \"width\": %d, \"height\": %d}",
 				(unsigned)c->tags,
@@ -47,6 +48,8 @@ ipc_clients(FILE *f)
 				c->isfloating ? "true" : "false",
 				c->isfullscreen ? "true" : "false",
 				c == focused ? "true" : "false",
+				c->tearing_rule ? "true" : "false",
+				c->adaptive_sync_rule,
 				c->background_max_fps,
 				c->geom.x, c->geom.y, c->geom.width, c->geom.height);
 		sep = ",";
@@ -68,12 +71,16 @@ ipc_outputs(FILE *f)
 		fprintf(f, ", \"enabled\": %s, \"width\": %d, \"height\": %d, "
 				"\"refresh_mhz\": %d, \"scale\": %.2f, "
 				"\"adaptive_sync\": %s, \"focused\": %s, "
-				"\"effects_enabled\": %s}",
+				"\"direct_scanout_enabled\": %s, \"tearing_enabled\": %s, "
+				"\"background_render\": %s, \"effects_enabled\": %s}",
 				o->enabled ? "true" : "false", o->width, o->height,
 				o->refresh, (double)o->scale,
 				o->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED
 					? "true" : "false",
 				m == selmon ? "true" : "false",
+				arcwm_direct_scanout ? "true" : "false",
+				arcwm_tearing_enabled ? "true" : "false",
+				arcwm_background_render ? "true" : "false",
 				arcwm_effects_enabled ? "true" : "false");
 		sep = ",";
 	}
@@ -123,9 +130,13 @@ ipc_request(int fd, uint32_t mask, void *data)
 		else if (!strcmp(cmd, "effects"))
 			ipc_effects(f, arg);
 		else if (!strcmp(cmd, "version"))
-			fprintf(f, "{\"version\": \"%s\", \"safe_mode\": %s, \"effects\": %s}\n",
+			fprintf(f, "{\"version\": \"%s\", \"safe_mode\": %s, \"effects\": %s, "
+					"\"config_loaded\": %s, \"config_path\": ",
 					VERSION, arcwm_safe_mode ? "true" : "false",
-					arcwm_effects_enabled ? "true" : "false");
+					arcwm_effects_enabled ? "true" : "false",
+					arcwm_config_loaded ? "true" : "false");
+			ipc_string(f, arcwm_config_path);
+			fputs("}\n", f);
 		else
 			fputs("{\"error\": \"unknown command\"}\n", f);
 		fclose(f);
