@@ -402,6 +402,7 @@ static void spawn(const Arg *arg);
 static void startdrag(struct wl_listener *listener, void *data);
 static void tag(const Arg *arg);
 static void tagmon(const Arg *arg);
+static void dwindle(Monitor *m);
 static void tile(Monitor *m);
 static void togglebar(const Arg *arg);
 static void togglefloating(const Arg *arg);
@@ -557,7 +558,6 @@ static struct wlr_xwayland *xwayland;
 static int arcwm_effects_enabled = 1;
 static int arcwm_throttle_hidden_only = 1;
 static int arcwm_safe_mode = 0;
-static void dwindle(Monitor *m);
 static void arcwm_apply_effects(void);
 #include "arcwm_throttle.h"
 #include "arcwm_ipc.h"

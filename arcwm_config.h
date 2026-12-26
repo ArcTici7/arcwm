@@ -117,9 +117,10 @@ arcwm_config_safe_defaults(ArcwmConfig *cfg)
 static inline char *
 arcwm_trim(char *s)
 {
+	size_t len;
 	while (*s && isspace((unsigned char)*s))
 		s++;
-	size_t len = strlen(s);
+	len = strlen(s);
 	while (len > 0 && isspace((unsigned char)s[len - 1]))
 		s[--len] = '\0';
 	return s;
@@ -200,8 +201,14 @@ arcwm_config_parse_string(ArcwmConfig *cfg, const char *text,
 		return -1;
 
 	for (line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+		char *t;
+		char *eq;
+		char *key;
+		char *val;
+		bool b = false;
+
 		arcwm_strip_comment(line);
-		char *t = arcwm_trim(line);
+		t = arcwm_trim(line);
 		if (*t == '\0')
 			continue;
 
@@ -226,25 +233,25 @@ arcwm_config_parse_string(ArcwmConfig *cfg, const char *text,
 			continue;
 		}
 
-		char *eq = strchr(t, '=');
+		eq = strchr(t, '=');
 		if (!eq) {
 			free(copy);
 			return -1;
 		}
 		*eq = '\0';
-		char *key = arcwm_trim(t);
-		char *val = arcwm_trim(eq + 1);
-		bool b = false;
+		key = arcwm_trim(t);
+		val = arcwm_trim(eq + 1);
 
 		if (section[0] == '\0' && !strcmp(key, "include") && val[0] == '[') {
 			char *p = val + 1;
 			while (*p && *p != ']') {
+				char *q;
 				while (*p && (isspace((unsigned char)*p) || *p == ','))
 					p++;
 				if (*p != '"')
 					break;
 				p++;
-				char *q = strchr(p, '"');
+				q = strchr(p, '"');
 				if (!q)
 					break;
 				if (out_includes && out_include_count && *out_include_count < max_includes) {
@@ -352,45 +359,53 @@ static inline int
 arcwm_config_load_file_rec(ArcwmConfig *cfg, const char *path,
 		const char **visited, size_t visited_count, int depth)
 {
+	FILE *fp;
+	long sz;
+	char *buf;
+	size_t rd;
+	size_t i;
+	char includes[ARCWM_MAX_INCLUDES][256] = {{0}};
+	size_t inc_count = 0;
+	int rc;
+	const char *next_visited[ARCWM_MAX_INCLUDE_DEPTH + 2];
+	char dir[256] = "";
+	const char *slash;
+
 	if (depth > ARCWM_MAX_INCLUDE_DEPTH)
 		return -2; /* include depth exceeded */
-	for (size_t i = 0; i < visited_count; i++) {
+	for (i = 0; i < visited_count; i++) {
 		if (!strcmp(visited[i], path))
 			return -3; /* include cycle */
 	}
-	FILE *fp = fopen(path, "rb");
+	fp = fopen(path, "rb");
 	if (!fp)
 		return -1;
 	fseek(fp, 0, SEEK_END);
-	long sz = ftell(fp);
+	sz = ftell(fp);
 	fseek(fp, 0, SEEK_SET);
 	if (sz < 0) {
 		fclose(fp);
 		return -1;
 	}
-	char *buf = malloc((size_t)sz + 1);
+	buf = malloc((size_t)sz + 1);
 	if (!buf) {
 		fclose(fp);
 		return -1;
 	}
-	size_t rd = fread(buf, 1, (size_t)sz, fp);
+	rd = fread(buf, 1, (size_t)sz, fp);
 	fclose(fp);
 	buf[rd] = '\0';
 
-	char includes[ARCWM_MAX_INCLUDES][256] = {{0}};
-	size_t inc_count = 0;
-	int rc = arcwm_config_parse_string(cfg, buf, includes, &inc_count, ARCWM_MAX_INCLUDES);
+	rc = arcwm_config_parse_string(cfg, buf, includes, &inc_count, ARCWM_MAX_INCLUDES);
 	free(buf);
 	if (rc != 0)
 		return rc;
 
-	const char *next_visited[ARCWM_MAX_INCLUDE_DEPTH + 2];
-	for (size_t i = 0; i < visited_count; i++)
+	for (i = 0; i < visited_count; i++)
 		next_visited[i] = visited[i];
 	next_visited[visited_count] = path;
 
-	char dir[256] = "";
-	const char *slash = strrchr(path, '/');
+	slash = strrchr(path, '/');
 	if (slash) {
 		size_t dlen = (size_t)(slash - path + 1);
 		if (dlen >= sizeof(dir))
@@ -399,7 +414,7 @@ arcwm_config_load_file_rec(ArcwmConfig *cfg, const char *path,
 		dir[dlen] = '\0';
 	}
 
-	for (size_t i = 0; i < inc_count; i++) {
+	for (i = 0; i < inc_count; i++) {
 		char full[512];
 		int plen;
 		if (includes[i][0] == '/')

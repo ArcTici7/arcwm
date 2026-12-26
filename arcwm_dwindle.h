@@ -89,19 +89,23 @@ arcwm_dwindle_layout(ArcwmRect work_area, const ArcwmDwindleConfig *cfg,
 {
 	size_t tiled_idx[256];
 	size_t n = 0;
+	size_t i;
+	size_t written = 0;
 	int gaps_in = cfg ? cfg->gaps_in : 0;
 	int gaps_out = cfg ? cfg->gaps_out : 0;
 	unsigned int base_bw = cfg ? cfg->border_px : 1;
+	unsigned int bw;
 	bool smart = cfg ? cfg->smart_borders : true;
 	float def_ratio = cfg && cfg->default_ratio > 0.0f
 			? arcwm_dwindle_clamp_ratio(cfg->default_ratio) : 0.5f;
+	ArcwmRect rem;
 
 	if (gaps_in < 0)
 		gaps_in = 0;
 	if (gaps_out < 0)
 		gaps_out = 0;
 
-	for (size_t i = 0; i < count && n < 256; i++) {
+	for (i = 0; i < count && n < 256; i++) {
 		if (inputs[i].is_floating || inputs[i].is_fullscreen || inputs[i].is_unmanaged)
 			continue;
 		tiled_idx[n++] = i;
@@ -109,39 +113,39 @@ arcwm_dwindle_layout(ArcwmRect work_area, const ArcwmDwindleConfig *cfg,
 	if (n == 0 || out_cap == 0)
 		return 0;
 
-	ArcwmRect rem = {
-		.x = work_area.x + gaps_out,
-		.y = work_area.y + gaps_out,
-		.width = work_area.width - 2 * gaps_out,
-		.height = work_area.height - 2 * gaps_out,
-	};
+	rem.x = work_area.x + gaps_out;
+	rem.y = work_area.y + gaps_out;
+	rem.width = work_area.width - 2 * gaps_out;
+	rem.height = work_area.height - 2 * gaps_out;
 	if (rem.width < 1)
 		rem.width = 1;
 	if (rem.height < 1)
 		rem.height = 1;
 
-	unsigned int bw = arcwm_smart_border_width(smart, base_bw, (int)n, false, false);
-	size_t written = 0;
+	bw = arcwm_smart_border_width(smart, base_bw, (int)n, false, false);
 
-	for (size_t i = 0; i < n && written < out_cap; i++) {
+	for (i = 0; i < n && written < out_cap; i++) {
 		const ArcwmDwindleInput *in = &inputs[tiled_idx[i]];
+		float ratio;
+		bool horiz;
+		ArcwmRect cur;
+
 		if (i == n - 1) {
-			out[written++] = (ArcwmDwindlePlacement){
-				.id = in->id,
-				.geom = rem,
-				.border_px = bw,
-			};
+			out[written].id = in->id;
+			out[written].geom = rem;
+			out[written].border_px = bw;
+			written++;
 			break;
 		}
 
-		float ratio = in->split_ratio > 0.0f
+		ratio = in->split_ratio > 0.0f
 				? arcwm_dwindle_clamp_ratio(in->split_ratio) : def_ratio;
-		bool horiz = arcwm_dwindle_split_horizontal(rem, in->split_flipped, cfg);
+		horiz = arcwm_dwindle_split_horizontal(rem, in->split_flipped, cfg);
 
-		ArcwmRect cur = rem;
+		cur = rem;
 		if (horiz) {
 			int usable = rem.width - gaps_in;
-			int w1 = usable > 1 ? (int)(usable * ratio + 0.5f) : 1;
+			int w1 = usable > 1 ? (int)((float)usable * ratio + 0.5f) : 1;
 			if (w1 < 1)
 				w1 = 1;
 			if (usable > 1 && w1 >= usable)
@@ -151,7 +155,7 @@ arcwm_dwindle_layout(ArcwmRect work_area, const ArcwmDwindleConfig *cfg,
 			rem.width = usable > 1 ? usable - w1 : 1;
 		} else {
 			int usable = rem.height - gaps_in;
-			int h1 = usable > 1 ? (int)(usable * ratio + 0.5f) : 1;
+			int h1 = usable > 1 ? (int)((float)usable * ratio + 0.5f) : 1;
 			if (h1 < 1)
 				h1 = 1;
 			if (usable > 1 && h1 >= usable)
@@ -161,11 +165,10 @@ arcwm_dwindle_layout(ArcwmRect work_area, const ArcwmDwindleConfig *cfg,
 			rem.height = usable > 1 ? usable - h1 : 1;
 		}
 
-		out[written++] = (ArcwmDwindlePlacement){
-			.id = in->id,
-			.geom = cur,
-			.border_px = bw,
-		};
+		out[written].id = in->id;
+		out[written].geom = cur;
+		out[written].border_px = bw;
+		written++;
 	}
 
 	return written;

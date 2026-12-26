@@ -65,9 +65,10 @@ static inline int
 arcwm_throttle_timeout_ms(int64_t now_ns, int64_t next_ns)
 {
 	int64_t diff = (next_ns - ARCWM_THROTTLE_SLACK_NS) - now_ns;
+	int64_t ms;
 	if (diff <= 0)
 		return 1;
-	int64_t ms = (diff + 999999LL) / 1000000LL;
+	ms = (diff + 999999LL) / 1000000LL;
 	if (ms < 1)
 		return 1;
 	if (ms > 1000)

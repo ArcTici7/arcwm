@@ -97,9 +97,10 @@ arcwm_throttle_handle_timer(void *data)
 	struct arcwm_paced_surface *p;
 
 	wl_list_for_each(p, &arcwm_paced_surfaces, link) {
+		int64_t interval;
 		if (p->count == 0)
 			continue;
-		int64_t interval = arcwm_surface_interval_ns(p->surface);
+		interval = arcwm_surface_interval_ns(p->surface);
 		if (interval == 0) {
 			while (p->count > 0)
 				arcwm_release_oldest(p, 0);
