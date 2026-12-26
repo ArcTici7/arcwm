@@ -256,6 +256,7 @@ struct Monitor {
 	uint64_t tearing_frames;
 	uint64_t vsync_frames;
 	ArcwmDwindleTree *dwindle_trees;
+	int vrr_from_rule; /* a window rule changed adaptive sync */
 };
 
 typedef struct {
@@ -4177,11 +4178,16 @@ arcwm_update_vrr_state(Monitor *m, Client *fs, struct wlr_output_state *pending)
 	if (fs && fs->adaptive_sync_rule >= 0) {
 		desired = (fs->adaptive_sync_rule == ARCWM_VRR_ON
 				|| fs->adaptive_sync_rule == ARCWM_VRR_FULLSCREEN);
+		m->vrr_from_rule = 1;
 	} else if (out_vrr == ARCWM_VRR_FULLSCREEN) {
 		desired = (fs != NULL);
 	} else if (out_vrr == ARCWM_VRR_ON || out_vrr == ARCWM_VRR_OFF) {
 		desired = (out_vrr == ARCWM_VRR_ON);
+	} else if (m->vrr_from_rule) {
+		desired = 0; /* the window that asked for it is gone */
 	}
+	if (!fs || fs->adaptive_sync_rule < 0)
+		m->vrr_from_rule = 0;
 	if (desired < 0)
 		return;
 	current = (m->wlr_output->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED);
