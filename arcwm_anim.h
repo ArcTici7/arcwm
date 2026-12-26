@@ -3,9 +3,6 @@
  * (github.com/mangowm/mango, GPL-3.0). Included from dwl.c. */
 #define ARCWM_MAX_CLOSING 16
 
-/* Mango's close curve; it opens and moves with the configurable one */
-static const float arcwm_close_curve[4] = {0.08f, 0.92f, 0.0f, 1.0f};
-
 struct arcwm_closing {
 	struct wlr_scene_node *node;
 	int x, y;
@@ -122,7 +119,8 @@ arcwm_anim_place(Client *c)
 {
 	int x = c->geom.x, y = c->geom.y;
 	int w = c->geom.width, h = c->geom.height;
-	int opening = !c->anim_shown && !client_is_unmanaged(c);
+	int opening = !c->anim_shown && !client_is_unmanaged(c)
+			&& arcwm_cfg.anim_open_slide;
 	int direct = !arcwm_anim_on() || c->isfullscreen || client_is_unmanaged(c)
 			|| !c->scene->node.enabled || cursor_mode == CurResize
 			|| (cursor_mode == CurMove && c == grabc);
@@ -149,6 +147,7 @@ arcwm_anim_place(Client *c)
 	c->anim_from_w = opening || !c->drawn_w ? w : c->drawn_w;
 	c->anim_from_h = opening || !c->drawn_h ? h : c->drawn_h;
 	c->anim_duration = opening ? arcwm_cfg.anim_open_ms : arcwm_cfg.anim_move_ms;
+	c->anim_opening = opening;
 	c->anim_start = arcwm_anim_ms();
 	c->anim_active = 1;
 	wlr_scene_node_set_position(&c->scene->node, c->anim_from_x, c->anim_from_y);
@@ -181,7 +180,7 @@ arcwm_anim_close(Client *c)
 	int i;
 
 	c->anim_shown = c->anim_active = 0;
-	if (!arcwm_anim_on() || arcwm_cfg.anim_close_ms <= 0)
+	if (!arcwm_anim_on() || !arcwm_cfg.anim_close_fade || arcwm_cfg.anim_close_ms <= 0)
 		return 0;
 	for (i = 0; i < ARCWM_MAX_CLOSING && arcwm_closing[i].node; i++);
 	if (i == ARCWM_MAX_CLOSING
@@ -206,7 +205,8 @@ arcwm_anim_tick(void)
 		if (!c->anim_active)
 			continue;
 		p = c->anim_duration > 0 ? (double)(now - c->anim_start) / c->anim_duration : 1;
-		e = arcwm_ease(arcwm_cfg.anim_curve, p);
+		e = arcwm_ease(c->anim_opening ? arcwm_cfg.curve_open
+				: arcwm_cfg.curve_move, p);
 		wlr_scene_node_set_position(&c->scene->node,
 				c->anim_from_x + (int)round(e * (c->anim_to_x - c->anim_from_x)),
 				c->anim_from_y + (int)round(e * (c->anim_to_y - c->anim_from_y)));
@@ -226,10 +226,11 @@ arcwm_anim_tick(void)
 			g->node = NULL;
 			continue;
 		}
-		e = arcwm_ease(arcwm_close_curve, p);
-		wlr_scene_node_set_position(g->node, g->x, g->y + (int)round(e * 80));
-		/* the fade is linear, unlike the movement */
-		arcwm_fade(g->node, (float)fmax(0, 1 - p));
+		e = arcwm_ease(arcwm_cfg.curve_close, p);
+		wlr_scene_node_set_position(g->node, g->x,
+				g->y + (int)round(e * arcwm_cfg.anim_close_drop));
+		e = arcwm_ease(arcwm_cfg.curve_fade, p);
+		arcwm_fade(g->node, (float)fmin(1, fmax(0, 1 - e)));
 		busy = 1;
 	}
 	if (busy)

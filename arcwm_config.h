@@ -111,7 +111,9 @@ typedef struct {
 	/* [animations] */
 	bool animations_enabled;
 	int anim_open_ms, anim_move_ms, anim_close_ms;
-	float anim_curve[4];
+	float curve_open[4], curve_move[4], curve_close[4], curve_fade[4];
+	bool anim_open_slide, anim_close_fade;
+	int anim_close_drop;
 	/* [misc] */
 	bool background_render;
 	bool throttle_hidden_only; /* true = "hidden", false = "unfocused" */
@@ -149,10 +151,12 @@ arcwm_config_defaults(ArcwmConfig *cfg)
 	cfg->anim_open_ms = 400;
 	cfg->anim_move_ms = 500;
 	cfg->anim_close_ms = 800;
-	cfg->anim_curve[0] = 0.46f;
-	cfg->anim_curve[1] = 1.0f;
-	cfg->anim_curve[2] = 0.29f;
-	cfg->anim_curve[3] = 1.0f;
+	memcpy(cfg->curve_open, (float[4]){0.46f, 1.0f, 0.29f, 1.0f}, sizeof(cfg->curve_open));
+	memcpy(cfg->curve_move, cfg->curve_open, sizeof(cfg->curve_move));
+	memcpy(cfg->curve_close, (float[4]){0.08f, 0.92f, 0.0f, 1.0f}, sizeof(cfg->curve_close));
+	memcpy(cfg->curve_fade, (float[4]){0.5f, 0.5f, 0.5f, 0.5f}, sizeof(cfg->curve_fade));
+	cfg->anim_open_slide = cfg->anim_close_fade = true;
+	cfg->anim_close_drop = 80;
 	cfg->background_render = false;
 	cfg->throttle_hidden_only = true;
 	cfg->logs = true;
@@ -554,6 +558,18 @@ arcwm_set_list(const char *v, char list[][256], size_t *count)
 }
 
 static inline int
+arcwm_set_curve(const char *v, float *out)
+{
+	float c[4];
+	int used = 0;
+	if (sscanf(v, "[ %f , %f , %f , %f ]%n", &c[0], &c[1], &c[2], &c[3], &used) != 4
+			|| !used || v[used] || c[0] < 0 || c[0] > 1 || c[2] < 0 || c[2] > 1)
+		return -1;
+	memcpy(out, c, sizeof(c));
+	return 1;
+}
+
+static inline int
 arcwm_set_general(ArcwmConfig *cfg, const char *s, const char *k, const char *v, int line)
 {
 	if (!strcmp(s, "decoration")) {
@@ -584,16 +600,32 @@ arcwm_set_general(ArcwmConfig *cfg, const char *s, const char *k, const char *v,
 	if (!strcmp(s, "dwindle") && !strcmp(k, "preserve_split"))
 		return arcwm_set_bool(v, &cfg->preserve_split);
 	if (!strcmp(s, "animations")) {
-		float *c = cfg->anim_curve;
-		int used = 0;
 		if (!strcmp(k, "enabled")) return arcwm_set_bool(v, &cfg->animations_enabled);
 		if (!strcmp(k, "duration_open")) return arcwm_set_int(v, &cfg->anim_open_ms);
 		if (!strcmp(k, "duration_move")) return arcwm_set_int(v, &cfg->anim_move_ms);
 		if (!strcmp(k, "duration_close")) return arcwm_set_int(v, &cfg->anim_close_ms);
-		if (!strcmp(k, "curve"))
-			return sscanf(v, "[ %f , %f , %f , %f ]%n", &c[0], &c[1], &c[2], &c[3], &used) == 4
-					&& used && !v[used] && c[0] >= 0 && c[0] <= 1 && c[2] >= 0 && c[2] <= 1
-					? 1 : -1;
+		if (!strcmp(k, "close_drop")) return arcwm_set_int(v, &cfg->anim_close_drop);
+		/* "curve" sets both opening and movement */
+		if (!strcmp(k, "curve")) {
+			int rc = arcwm_set_curve(v, cfg->curve_open);
+			return rc == 1 ? arcwm_set_curve(v, cfg->curve_move) : rc;
+		}
+		if (!strcmp(k, "curve_open")) return arcwm_set_curve(v, cfg->curve_open);
+		if (!strcmp(k, "curve_move")) return arcwm_set_curve(v, cfg->curve_move);
+		if (!strcmp(k, "curve_close")) return arcwm_set_curve(v, cfg->curve_close);
+		if (!strcmp(k, "curve_fade")) return arcwm_set_curve(v, cfg->curve_fade);
+		if (!strcmp(k, "open_style")) {
+			if (strcmp(v, "\"slide\"") && strcmp(v, "\"none\""))
+				return -1;
+			cfg->anim_open_slide = !strcmp(v, "\"slide\"");
+			return 1;
+		}
+		if (!strcmp(k, "close_style")) {
+			if (strcmp(v, "\"fade\"") && strcmp(v, "\"none\""))
+				return -1;
+			cfg->anim_close_fade = !strcmp(v, "\"fade\"");
+			return 1;
+		}
 		return 0;
 	}
 	if (!strcmp(s, "xwayland")) {

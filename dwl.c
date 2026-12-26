@@ -172,7 +172,7 @@ typedef struct {
 	int drag_was_tiled;
 	float split_ratio;
 	float opacity;
-	int anim_shown, anim_active, anim_duration;
+	int anim_shown, anim_active, anim_duration, anim_opening;
 	int anim_from_x, anim_from_y, anim_to_x, anim_to_y;
 	int anim_from_w, anim_from_h, anim_to_w, anim_to_h;
 	int drawn_w, drawn_h; /* size on screen right now */
