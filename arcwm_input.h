@@ -80,9 +80,12 @@ arcwm_handle_bind(uint32_t mods, xkb_keysym_t sym)
 				| (k->mods & ARCWM_MOD_ALT ? WLR_MODIFIER_ALT : 0)
 				| (k->mods & ARCWM_MOD_CTRL ? WLR_MODIFIER_CTRL : 0)
 				| (k->mods & ARCWM_MOD_SHIFT ? WLR_MODIFIER_SHIFT : 0);
-		if (CLEANMASK(mods) == CLEANMASK(want) && sym != XKB_KEY_NoSymbol
-				&& sym == xkb_keysym_from_name(k->key, XKB_KEYSYM_CASE_INSENSITIVE))
-			break;
+		if (CLEANMASK(mods) == CLEANMASK(want) && sym != XKB_KEY_NoSymbol) {
+			xkb_keysym_t target = xkb_keysym_from_name(k->key, XKB_KEYSYM_CASE_INSENSITIVE);
+			if (target != XKB_KEY_NoSymbol
+					&& xkb_keysym_to_lower(sym) == xkb_keysym_to_lower(target))
+				break;
+		}
 	}
 	if (!i)
 		return 0;
@@ -101,6 +104,8 @@ arcwm_handle_bind(uint32_t mods, xkb_keysym_t sym)
 		togglefloating(&a);
 	} else if (!strcmp(b.action, "toggle_fullscreen")) {
 		togglefullscreen(&a);
+	} else if (!strcmp(b.action, "toggle_split")) {
+		arcwm_togglesplit(&a);
 	} else if (!strcmp(b.action, "focus_next") || !strcmp(b.action, "focus_prev")) {
 		a.i = b.action[6] == 'n' ? 1 : -1;
 		focusstack(&a);

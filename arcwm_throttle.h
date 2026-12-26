@@ -83,6 +83,8 @@ arcwm_throttle_rearm(void)
 	}
 	if (earliest == 0) {
 		arcwm_throttle_armed = false;
+		if (arcwm_throttle_timer)
+			wl_event_source_timer_update(arcwm_throttle_timer, 0);
 		return;
 	}
 	arcwm_throttle_armed = true;
@@ -142,8 +144,14 @@ arcwm_throttle_handle_commit(struct wl_listener *listener, void *data)
 			|| !surface->pending.buffer)
 		return;
 	interval = arcwm_surface_interval_ns(surface);
-	if (interval == 0)
+	if (interval == 0) {
+		if (p->count > 0) {
+			while (p->count > 0)
+				arcwm_release_oldest(p, 0);
+			arcwm_throttle_rearm();
+		}
 		return;
+	}
 	now = arcwm_now_ns();
 	if (p->count == 0 && arcwm_throttle_slot_open(now, p->next_ns)) {
 		p->next_ns = arcwm_throttle_advance(now, p->next_ns, interval);

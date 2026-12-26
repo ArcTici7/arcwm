@@ -117,6 +117,7 @@ typedef struct {
 	const Arg arg;
 } Button;
 
+#include "arcwm_dwindle.h"
 typedef struct Monitor Monitor;
 typedef struct {
 	/* Must keep this field first */
@@ -168,6 +169,7 @@ typedef struct {
 	uint32_t tags;
 	int isfloating, isurgent, isfullscreen;
 	int background_max_fps, split_flipped, tearing_rule, adaptive_sync_rule;
+	int drag_was_tiled;
 	float split_ratio;
 } Client;
 
@@ -252,6 +254,7 @@ struct Monitor {
 	uint64_t composited_frames;
 	uint64_t tearing_frames;
 	uint64_t vsync_frames;
+	ArcwmDwindleTree *dwindle_trees;
 };
 
 typedef struct {
@@ -566,7 +569,6 @@ static struct wlr_xwayland *xwayland;
 #include "client.h"
 
 #include "ime.h"
-#include "arcwm_dwindle.h"
 #include "arcwm_config.h"
 static ArcwmConfig arcwm_cfg;
 static char arcwm_config_path[512] = "";
@@ -586,9 +588,16 @@ static int arcwm_direct_scanout = 1;
 static int arcwm_tearing_enabled = 0;
 static int arcwm_safe_mode = 0;
 static int arcwm_sloppyfocus = 1;
+static int arcwm_resize_tiled = 0;
+static int arcwm_resize_last_x = 0;
+static int arcwm_resize_last_y = 0;
 static struct wl_event_source *arcwm_sighup_source;
 static void arcwm_apply_effects(void);
-static void arcwm_output_state(struct wlr_output *o, struct wlr_output_state *state, int *x, int *y);
+static ArcwmDwindleConfig arcwm_dwindle_cfg(void);
+static ArcwmDwindleTree *arcwm_dwindle_tree_for(Monitor *m);
+static Client *arcwm_find_tiled_at(Monitor *m, double x, double y, Client *exclude);
+static void arcwm_togglesplit(const Arg *arg);
+static void arcwm_output_state(struct wlr_output *o, struct wlr_output_state *state, int *x, int *y, int *has_pos);
 static void arcwm_sync_runtime_from_cfg(void);
 static void arcwm_load_config(int reload);
 static int arcwm_handle_sighup(int signal_number, void *data);
@@ -711,7 +720,7 @@ applyrules(Client *c)
 	}
 
 	c->background_max_fps = 0;
-	c->tearing_rule = 0;
+	c->tearing_rule = -1;
 	c->adaptive_sync_rule = -1;
 	if (!arcwm_safe_mode && arcwm_cfg.rule_count > 0) {
 		size_t ri;
@@ -936,15 +945,58 @@ buttonpress(struct wl_listener *listener, void *data)
 	case WL_POINTER_BUTTON_STATE_RELEASED:
 		/* If you released any buttons, we exit interactive move/resize mode. */
 		if (!locked && cursor_mode != CurNormal && cursor_mode != CurPressed) {
+			Client *dropped = grabc;
+			int was_move = (cursor_mode == CurMove);
+			int was_tiled_resize = arcwm_resize_tiled;
+			int retile = (dropped && was_move && dropped->drag_was_tiled);
 			cursor_mode = CurNormal;
+			arcwm_resize_tiled = 0;
+			grabc = NULL;
 			wlr_seat_pointer_notify_button(seat, event->time_msec, event->button, event->state);
 			/* Update the cursor */
 			wlr_seat_pointer_clear_focus(seat);
 			motionnotify(0, NULL, 0, 0, 0, 0);
 			/* Drop the window off on its new monitor */
 			selmon = xytomon(cursor->x, cursor->y);
-			setmon(grabc, selmon, 0);
-			grabc = NULL;
+			if (dropped) {
+				if (retile) {
+					Monitor *oldmon = dropped->mon;
+					Client *target = selmon ? arcwm_find_tiled_at(selmon, cursor->x, cursor->y, dropped) : NULL;
+					ArcwmRect trect = {0, 0, 0, 0};
+					if (target) {
+						trect.x = target->geom.x;
+						trect.y = target->geom.y;
+						trect.width = target->geom.width;
+						trect.height = target->geom.height;
+					}
+					dropped->drag_was_tiled = 0;
+					if (oldmon && oldmon != selmon) {
+						ArcwmDwindleTree *ot = arcwm_dwindle_tree_for(oldmon);
+						if (ot)
+							arcwm_dwindle_tree_remove(ot, (uintptr_t)dropped);
+						setmon(dropped, selmon, 0);
+					}
+					dropped->isfloating = 0;
+					if (selmon && selmon->lt[selmon->sellt]->arrange == dwindle) {
+						ArcwmDwindleTree *dt = arcwm_dwindle_tree_for(selmon);
+						ArcwmDwindleConfig dcfg = arcwm_dwindle_cfg();
+						ArcwmRect area = { selmon->w.x, selmon->w.y, selmon->w.width, selmon->w.height };
+						if (dt)
+							arcwm_dwindle_tree_insert_at(dt, (uintptr_t)dropped,
+								(uintptr_t)target, trect,
+								(int)round(cursor->x), (int)round(cursor->y),
+								area, &dcfg);
+					}
+					if (selmon)
+						arrange(selmon);
+					if (oldmon && oldmon != selmon)
+						arrange(oldmon);
+					focusclient(dropped, NULL, 1);
+					printstatus();
+				} else if (!was_tiled_resize) {
+					setmon(dropped, selmon, 0);
+				}
+			}
 			return;
 		}
 		cursor_mode = CurNormal;
@@ -1091,6 +1143,7 @@ cleanupmon(struct wl_listener *listener, void *data)
 	closemon(m);
 	wlr_scene_node_destroy(&m->fullscreen_bg->node);
 	wlr_scene_node_destroy(&m->blur->node);
+	free(m->dwindle_trees);
 	free(m);
 }
 
@@ -1446,6 +1499,9 @@ createmon(struct wl_listener *listener, void *data)
 
 	m = wlr_output->data = ecalloc(1, sizeof(*m));
 	m->wlr_output = wlr_output;
+	m->dwindle_trees = ecalloc(TAGCOUNT, sizeof(*m->dwindle_trees));
+	for (i = 0; i < TAGCOUNT; i++)
+		arcwm_dwindle_tree_init(&m->dwindle_trees[i]);
 
 	wl_list_init(&m->dwl_ipc_outputs);
 
@@ -1474,7 +1530,7 @@ createmon(struct wl_listener *listener, void *data)
 	 * monitor supports only a specific set of modes. We just pick the
 	 * monitor's preferred mode; a more sophisticated compositor would let
 	 * the user configure it. */
-	arcwm_output_state(wlr_output, &state, &m->m.x, &m->m.y);
+	arcwm_output_state(wlr_output, &state, &m->m.x, &m->m.y, NULL);
 
 	/* Set up event listeners */
 	LISTEN(&wlr_output->events.frame, &m->frame, rendermon);
@@ -2705,6 +2761,20 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 			.width = grabc->geom.width, .height = grabc->geom.height}, 1);
 		return;
 	} else if (cursor_mode == CurResize) {
+		if (arcwm_resize_tiled && grabc && grabc->mon) {
+			int cx = (int)round(cursor->x);
+			int cy = (int)round(cursor->y);
+			int dx = cx - arcwm_resize_last_x;
+			int dy = cy - arcwm_resize_last_y;
+			ArcwmDwindleTree *dt = arcwm_dwindle_tree_for(grabc->mon);
+			ArcwmDwindleConfig dcfg = arcwm_dwindle_cfg();
+			ArcwmRect area = { grabc->mon->w.x, grabc->mon->w.y, grabc->mon->w.width, grabc->mon->w.height };
+			arcwm_resize_last_x = cx;
+			arcwm_resize_last_y = cy;
+			if (dt && arcwm_dwindle_tree_resize_leaf(dt, (uintptr_t)grabc, dx, dy, area, &dcfg))
+				arrange(grabc->mon);
+			return;
+		}
 		resize(grabc, (struct wlr_box){.x = grabc->geom.x, .y = grabc->geom.y,
 			.width = (int)round(cursor->x) - grabc->geom.x, .height = (int)round(cursor->y) - grabc->geom.y}, 1);
 		return;
@@ -2759,11 +2829,14 @@ moveresize(const Arg *arg)
 	if (!grabc || client_is_unmanaged(grabc) || grabc->isfullscreen || !grabc->mon)
 		return;
 
-	/* Hyprland/MangoWM drag-to-float: shrink tiled window under cursor and reflow */
-	if (grabc->mon->lt[grabc->mon->sellt]->arrange) {
+	/* Hyprland-style drag: float & shrink on CurMove (re-tiles on drop);
+	 * resize tiled dwindle windows in-place on CurResize. */
+	arcwm_resize_tiled = 0;
+	if (arg->ui == CurMove && grabc->mon->lt[grabc->mon->sellt]->arrange) {
 		int was_floating = grabc->isfloating;
+		grabc->drag_was_tiled = !was_floating;
 		setfloating(grabc, 1);
-		if (!was_floating && arg->ui == CurMove) {
+		if (!was_floating) {
 			ArcwmRect orig = { grabc->geom.x, grabc->geom.y, grabc->geom.width, grabc->geom.height };
 			ArcwmRect area = { grabc->mon->w.x, grabc->mon->w.y, grabc->mon->w.width, grabc->mon->w.height };
 			ArcwmRect shrunk = arcwm_drag_float_geom(orig, area, (int)round(cursor->x), (int)round(cursor->y));
@@ -2773,6 +2846,16 @@ moveresize(const Arg *arg)
 			}, 1);
 			arrange(grabc->mon);
 		}
+	} else if (arg->ui == CurResize && !grabc->isfloating
+			&& grabc->mon->lt[grabc->mon->sellt]->arrange == dwindle) {
+		arcwm_resize_tiled = 1;
+		arcwm_resize_last_x = (int)round(cursor->x);
+		arcwm_resize_last_y = (int)round(cursor->y);
+		cursor_mode = CurResize;
+		wlr_cursor_set_xcursor(cursor, cursor_mgr, "se-resize");
+		return;
+	} else if (arg->ui == CurResize && grabc->mon->lt[grabc->mon->sellt]->arrange) {
+		setfloating(grabc, 1);
 	}
 	switch (arg->ui) {
 	case CurMove:
@@ -3027,7 +3110,7 @@ rendermon(struct wl_listener *listener, void *data)
 				tearing_control_mgr, surf)
 				== WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC)
 			hint_async = 1;
-		want_tearing = hint_async && (arcwm_tearing_enabled || fs->tearing_rule);
+		want_tearing = hint_async && (fs->tearing_rule >= 0 ? fs->tearing_rule : arcwm_tearing_enabled);
 	}
 
 	wlr_output_state_init(&pending);
@@ -3281,7 +3364,7 @@ setfullscreen(Client *c, int fullscreen)
 	c->isfullscreen = fullscreen;
 	if (!c->mon || !client_surface(c)->mapped)
 		return;
-	c->bw = fullscreen ? 0 : borderpx;
+	c->bw = fullscreen ? 0 : (unsigned int)arcwm_border_px_val;
 	client_set_fullscreen(c, fullscreen);
 
 	if (fullscreen) {
@@ -3827,7 +3910,7 @@ arcwm_sync_runtime_from_cfg(void)
 
 /* Add the [output."NAME"] settings for an output to a pending state */
 void
-arcwm_output_state(struct wlr_output *o, struct wlr_output_state *state, int *x, int *y)
+arcwm_output_state(struct wlr_output *o, struct wlr_output_state *state, int *x, int *y, int *has_pos)
 {
 	const ArcwmOutput *out;
 	struct wlr_output_mode *mode, *best;
@@ -3868,6 +3951,8 @@ arcwm_output_state(struct wlr_output *o, struct wlr_output_state *state, int *x,
 		if (out->has_position) {
 			*x = out->x;
 			*y = out->y;
+			if (has_pos)
+				*has_pos = 1;
 		}
 	}
 }
@@ -3959,7 +4044,7 @@ arcwm_load_config(int reload)
 			const char *title = client_get_title(c);
 			size_t ri;
 			c->background_max_fps = 0;
-			c->tearing_rule = 0;
+			c->tearing_rule = -1;
 			c->adaptive_sync_rule = -1;
 			if (!arcwm_safe_mode) {
 				for (ri = 0; ri < arcwm_cfg.rule_count; ri++) {
@@ -3978,15 +4063,15 @@ arcwm_load_config(int reload)
 		arcwm_apply_effects();
 		wl_list_for_each(m, &mons, link) {
 			struct wlr_output_state state;
-			int x = -1, y = -1;
+			int x = 0, y = 0, has_pos = 0;
 			if (!m->wlr_output->enabled)
 				continue;
 			wlr_output_state_init(&state);
-			arcwm_output_state(m->wlr_output, &state, &x, &y);
+			arcwm_output_state(m->wlr_output, &state, &x, &y, &has_pos);
 			if (state.committed && !wlr_output_commit_state(m->wlr_output, &state))
 				wlr_log(WLR_ERROR, "%s rejected its settings", m->wlr_output->name);
 			wlr_output_state_finish(&state);
-			if (x != -1 || y != -1)
+			if (has_pos)
 				wlr_output_layout_add(output_layout, m->wlr_output, x, y);
 		}
 		updatemons(NULL, NULL);
@@ -4010,14 +4095,9 @@ reloadconfig(const Arg *arg)
 	arcwm_autostart(1);
 }
 
-void
-dwindle(Monitor *m)
+static ArcwmDwindleConfig
+arcwm_dwindle_cfg(void)
 {
-	ArcwmDwindleInput in[256];
-	ArcwmDwindlePlacement out[256];
-	Client *map[256];
-	Client *c;
-	size_t n = 0, placed, i;
 	ArcwmDwindleConfig cfg = {
 		.gaps_in = arcwm_safe_mode ? 0 : arcwm_gaps_in_val,
 		.gaps_out = arcwm_safe_mode ? 0 : arcwm_gaps_out_val,
@@ -4025,25 +4105,90 @@ dwindle(Monitor *m)
 		.smart_borders = arcwm_smart_borders,
 		.default_ratio = 0.5f,
 	};
-	ArcwmRect area = { m->w.x, m->w.y, m->w.width, m->w.height };
+	return cfg;
+}
+
+static ArcwmDwindleTree *
+arcwm_dwindle_tree_for(Monitor *m)
+{
+	unsigned int i;
+	uint32_t tags;
+
+	if (!m || !m->dwindle_trees)
+		return NULL;
+	tags = m->tagset[m->seltags] & TAGMASK;
+	for (i = 0; i < TAGCOUNT; i++) {
+		if (tags & (1u << i))
+			return &m->dwindle_trees[i];
+	}
+	return &m->dwindle_trees[0];
+}
+
+static Client *
+arcwm_find_tiled_at(Monitor *m, double x, double y, Client *exclude)
+{
+	Client *c;
 
 	wl_list_for_each(c, &clients, link) {
-		if (!VISIBLEON(c, m) || n >= 256)
+		if (c == exclude || c->mon != m || !VISIBLEON(c, m)
+				|| c->isfloating || c->isfullscreen || client_is_unmanaged(c))
 			continue;
-		map[n] = c;
-		in[n] = (ArcwmDwindleInput){
-			.id = (int)n,
-			.is_floating = c->isfloating,
-			.is_fullscreen = c->isfullscreen,
-			.is_unmanaged = client_is_unmanaged(c),
-			.split_flipped = c->split_flipped,
-			.split_ratio = c->split_ratio,
-		};
-		n++;
+		if (x >= c->geom.x && x < c->geom.x + c->geom.width
+				&& y >= c->geom.y && y < c->geom.y + c->geom.height)
+			return c;
 	}
-	placed = arcwm_dwindle_layout(area, &cfg, in, n, out, 256);
+	return NULL;
+}
+
+static void
+arcwm_togglesplit(const Arg *arg)
+{
+	Client *sel = focustop(selmon);
+	ArcwmDwindleTree *dt;
+
+	(void)arg;
+	if (!sel || !selmon || sel->isfloating || sel->isfullscreen)
+		return;
+	dt = arcwm_dwindle_tree_for(selmon);
+	if (dt && arcwm_dwindle_tree_toggle_split(dt, (uintptr_t)sel))
+		arrange(selmon);
+}
+
+void
+dwindle(Monitor *m)
+{
+	ArcwmDwindleTree *dt = arcwm_dwindle_tree_for(m);
+	ArcwmDwindleConfig cfg = arcwm_dwindle_cfg();
+	ArcwmDwindleTreePlacement out[256];
+	uintptr_t ids[256];
+	uintptr_t focus_id = 0;
+	ArcwmRect area = { m->w.x, m->w.y, m->w.width, m->w.height };
+	Client *c;
+	size_t n = 0, placed, i;
+
+	if (!dt)
+		return;
+	wl_list_for_each(c, &clients, link) {
+		if (!VISIBLEON(c, m) || c->isfloating || c->isfullscreen
+				|| client_is_unmanaged(c) || n >= 256)
+			continue;
+		ids[n++] = (uintptr_t)c;
+	}
+	/* Pick the most recently focused tiled client already in the tree so a
+	 * newly opened window splits the window the user was looking at. */
+	wl_list_for_each(c, &fstack, flink) {
+		if (!VISIBLEON(c, m) || c->isfloating || c->isfullscreen
+				|| client_is_unmanaged(c))
+			continue;
+		if (arcwm_dwindle_find_leaf(dt, (uintptr_t)c) >= 0) {
+			focus_id = (uintptr_t)c;
+			break;
+		}
+	}
+	arcwm_dwindle_tree_sync(dt, area, &cfg, ids, n, focus_id);
+	placed = arcwm_dwindle_tree_layout(dt, area, &cfg, out, 256);
 	for (i = 0; i < placed; i++) {
-		Client *tc = map[out[i].id];
+		Client *tc = (Client *)out[i].id;
 		tc->bw = out[i].border_px;
 		resize(tc, (struct wlr_box){
 			.x = out[i].geom.x,
@@ -4066,8 +4211,10 @@ togglefloating(const Arg *arg)
 {
 	Client *sel = focustop(selmon);
 	/* return if fullscreen */
-	if (sel && !sel->isfullscreen)
+	if (sel && !sel->isfullscreen) {
+		sel->drag_was_tiled = 0;
 		setfloating(sel, !sel->isfloating);
+	}
 }
 
 void
@@ -4226,6 +4373,8 @@ unmapnotify(struct wl_listener *listener, void *data)
 	struct wlr_scene_node *ghost, **slot;
 	if (c == grabc) {
 		cursor_mode = CurNormal;
+		arcwm_resize_tiled = 0;
+		c->drag_was_tiled = 0;
 		grabc = NULL;
 	}
 	if (c == focused_client)

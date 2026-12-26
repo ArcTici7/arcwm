@@ -1,12 +1,21 @@
 /* ArcWM native Hyprland-style dwindle layout engine (pure C, wlroots-free).
  *
- * Designed so it can be compiled and exhaustively unit-tested headlessly
- * with gcc before linking against dwl/wlroots. */
+ * Uses a real Binary Space Partition (BSP) tree per monitor/tag:
+ *  - Opening a window splits the currently focused tiled leaf by its aspect ratio.
+ *  - Closing or floating a window collapses its parent split and promotes its sibling.
+ *  - Dropping a dragged window splits the target leaf on the half nearest the cursor.
+ *  - Resizing a tiled window adjusts its nearest horizontal/vertical ancestor split ratio.
+ *
+ * Pure C (C90-friendly declarations) so it can be unit-tested headlessly
+ * with gcc -Wall -Wextra -Werror before linking against dwl/wlroots. */
 #ifndef ARCWM_DWINDLE_H
 #define ARCWM_DWINDLE_H
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+
+#define ARCWM_DWINDLE_MAX_NODES 512
 
 typedef struct {
 	int x;
@@ -31,6 +40,12 @@ typedef struct {
 } ArcwmDwindlePlacement;
 
 typedef struct {
+	uintptr_t id;
+	ArcwmRect geom;
+	unsigned int border_px;
+} ArcwmDwindleTreePlacement;
+
+typedef struct {
 	int gaps_in;            /* gap between adjacent tiled windows */
 	int gaps_out;           /* outer margin around monitor work area */
 	unsigned int border_px; /* nominal border width */
@@ -39,6 +54,23 @@ typedef struct {
 	bool force_vertical;    /* true = split top/bottom regardless of aspect */
 	bool force_horizontal;  /* true = split left/right regardless of aspect */
 } ArcwmDwindleConfig;
+
+typedef struct {
+	bool used;
+	bool is_leaf;
+	uintptr_t client_id;    /* valid when is_leaf */
+	int parent;             /* -1 for root */
+	int left;               /* first child (left or top) */
+	int right;              /* second child (right or bottom) */
+	bool horiz;             /* true = left|right split, false = top/bottom split */
+	float ratio;            /* fraction given to left child (0.1..0.9) */
+} ArcwmDwindleNode;
+
+typedef struct {
+	int root;               /* -1 when empty */
+	int count;              /* number of allocated nodes */
+	ArcwmDwindleNode nodes[ARCWM_DWINDLE_MAX_NODES];
+} ArcwmDwindleTree;
 
 /* Compute effective border width for a client on a monitor.
  * Smart borders only apply to normal managed tiled windows; floating,
@@ -64,6 +96,25 @@ arcwm_dwindle_clamp_ratio(float r)
 	return r;
 }
 
+static inline ArcwmRect
+arcwm_dwindle_inner_area(ArcwmRect work_area, const ArcwmDwindleConfig *cfg)
+{
+	int gaps_out = cfg ? cfg->gaps_out : 0;
+	ArcwmRect inner;
+
+	if (gaps_out < 0)
+		gaps_out = 0;
+	inner.x = work_area.x + gaps_out;
+	inner.y = work_area.y + gaps_out;
+	inner.width = work_area.width - 2 * gaps_out;
+	inner.height = work_area.height - 2 * gaps_out;
+	if (inner.width < 1)
+		inner.width = 1;
+	if (inner.height < 1)
+		inner.height = 1;
+	return inner;
+}
+
 /* Decide whether to split horizontally (side-by-side) or vertically (stacked). */
 static inline bool
 arcwm_dwindle_split_horizontal(ArcwmRect r, bool flipped,
@@ -79,99 +130,530 @@ arcwm_dwindle_split_horizontal(ArcwmRect r, bool flipped,
 	return flipped ? !horiz : horiz;
 }
 
-/* Compute dwindle placements for inputs[0..count-1].
- * Only non-floating, non-fullscreen, non-unmanaged inputs are tiled.
- * Returns number of placements written to out (<= out_cap). */
+static inline void
+arcwm_dwindle_split_rect(ArcwmRect box, bool horiz, float ratio, int gaps_in,
+		ArcwmRect *out_first, ArcwmRect *out_second)
+{
+	ArcwmRect a = box;
+	ArcwmRect b = box;
+	float r = arcwm_dwindle_clamp_ratio(ratio > 0.0f ? ratio : 0.5f);
+
+	if (gaps_in < 0)
+		gaps_in = 0;
+	if (horiz) {
+		int usable = box.width - gaps_in;
+		int w1 = usable > 1 ? (int)((float)usable * r + 0.5f) : 1;
+		if (w1 < 1)
+			w1 = 1;
+		if (usable > 1 && w1 >= usable)
+			w1 = usable - 1;
+		a.width = w1;
+		b.x = box.x + w1 + gaps_in;
+		b.width = usable > 1 ? usable - w1 : 1;
+	} else {
+		int usable = box.height - gaps_in;
+		int h1 = usable > 1 ? (int)((float)usable * r + 0.5f) : 1;
+		if (h1 < 1)
+			h1 = 1;
+		if (usable > 1 && h1 >= usable)
+			h1 = usable - 1;
+		a.height = h1;
+		b.y = box.y + h1 + gaps_in;
+		b.height = usable > 1 ? usable - h1 : 1;
+	}
+	if (out_first)
+		*out_first = a;
+	if (out_second)
+		*out_second = b;
+}
+
+/* Determine which side of a target window rect a cursor drop landed on.
+ * Sets *out_horiz (true = left/right, false = top/bottom) and
+ * *out_insert_first (true = left/top half, false = right/bottom half). */
+static inline void
+arcwm_dwindle_drop_side(ArcwmRect target, int cursor_x, int cursor_y,
+		bool *out_horiz, bool *out_insert_first)
+{
+	float w = target.width > 0 ? (float)target.width : 1.0f;
+	float h = target.height > 0 ? (float)target.height : 1.0f;
+	float dx = ((float)cursor_x - ((float)target.x + w * 0.5f)) / w;
+	float dy = ((float)cursor_y - ((float)target.y + h * 0.5f)) / h;
+	float adx = dx < 0.0f ? -dx : dx;
+	float ady = dy < 0.0f ? -dy : dy;
+	bool horiz = adx >= ady;
+
+	if (out_horiz)
+		*out_horiz = horiz;
+	if (out_insert_first)
+		*out_insert_first = horiz ? (dx < 0.0f) : (dy < 0.0f);
+}
+
+/* ---- BSP tree operations ---- */
+
+static inline void
+arcwm_dwindle_tree_init(ArcwmDwindleTree *t)
+{
+	int i;
+	if (!t)
+		return;
+	t->root = -1;
+	t->count = 0;
+	for (i = 0; i < ARCWM_DWINDLE_MAX_NODES; i++) {
+		t->nodes[i].used = false;
+		t->nodes[i].is_leaf = false;
+		t->nodes[i].client_id = 0;
+		t->nodes[i].parent = -1;
+		t->nodes[i].left = -1;
+		t->nodes[i].right = -1;
+		t->nodes[i].horiz = true;
+		t->nodes[i].ratio = 0.5f;
+	}
+}
+
+static inline int
+arcwm_dwindle_alloc_node(ArcwmDwindleTree *t)
+{
+	int i;
+	for (i = 0; i < ARCWM_DWINDLE_MAX_NODES; i++) {
+		if (!t->nodes[i].used) {
+			t->nodes[i].used = true;
+			t->nodes[i].is_leaf = false;
+			t->nodes[i].client_id = 0;
+			t->nodes[i].parent = -1;
+			t->nodes[i].left = -1;
+			t->nodes[i].right = -1;
+			t->nodes[i].horiz = true;
+			t->nodes[i].ratio = 0.5f;
+			t->count++;
+			return i;
+		}
+	}
+	return -1;
+}
+
+static inline void
+arcwm_dwindle_free_node(ArcwmDwindleTree *t, int idx)
+{
+	if (idx < 0 || idx >= ARCWM_DWINDLE_MAX_NODES || !t->nodes[idx].used)
+		return;
+	t->nodes[idx].used = false;
+	t->nodes[idx].client_id = 0;
+	t->nodes[idx].parent = -1;
+	t->nodes[idx].left = -1;
+	t->nodes[idx].right = -1;
+	t->count--;
+}
+
+static inline int
+arcwm_dwindle_find_leaf(const ArcwmDwindleTree *t, uintptr_t id)
+{
+	int i;
+	if (!t || id == 0)
+		return -1;
+	for (i = 0; i < ARCWM_DWINDLE_MAX_NODES; i++) {
+		if (t->nodes[i].used && t->nodes[i].is_leaf && t->nodes[i].client_id == id)
+			return i;
+	}
+	return -1;
+}
+
+static inline int
+arcwm_dwindle_leaf_count(const ArcwmDwindleTree *t)
+{
+	int i, n = 0;
+	if (!t)
+		return 0;
+	for (i = 0; i < ARCWM_DWINDLE_MAX_NODES; i++) {
+		if (t->nodes[i].used && t->nodes[i].is_leaf)
+			n++;
+	}
+	return n;
+}
+
+static inline int
+arcwm_dwindle_rightmost_leaf(const ArcwmDwindleTree *t)
+{
+	int cur;
+	if (!t || t->root < 0)
+		return -1;
+	cur = t->root;
+	while (cur >= 0 && !t->nodes[cur].is_leaf) {
+		if (t->nodes[cur].right >= 0)
+			cur = t->nodes[cur].right;
+		else
+			cur = t->nodes[cur].left;
+	}
+	return cur;
+}
+
+static inline bool
+arcwm_dwindle_leaf_rect(const ArcwmDwindleTree *t, int target_idx,
+		ArcwmRect work_area, const ArcwmDwindleConfig *cfg, ArcwmRect *out_rect)
+{
+	int path[ARCWM_DWINDLE_MAX_NODES];
+	int depth = 0;
+	int cur = target_idx;
+	int gaps_in = cfg ? cfg->gaps_in : 0;
+	ArcwmRect box;
+
+	if (!t || target_idx < 0 || !t->nodes[target_idx].used)
+		return false;
+	while (cur >= 0 && depth < ARCWM_DWINDLE_MAX_NODES) {
+		path[depth++] = cur;
+		cur = t->nodes[cur].parent;
+	}
+	box = arcwm_dwindle_inner_area(work_area, cfg);
+	while (depth > 1) {
+		int p = path[depth - 1];
+		int child = path[depth - 2];
+		ArcwmRect a, b;
+		arcwm_dwindle_split_rect(box, t->nodes[p].horiz, t->nodes[p].ratio,
+				gaps_in, &a, &b);
+		box = (child == t->nodes[p].left) ? a : b;
+		depth--;
+	}
+	if (out_rect)
+		*out_rect = box;
+	return true;
+}
+
+/* Remove a client leaf, collapsing its parent split and promoting its sibling. */
+static inline bool
+arcwm_dwindle_tree_remove(ArcwmDwindleTree *t, uintptr_t id)
+{
+	int leaf = arcwm_dwindle_find_leaf(t, id);
+	int parent, sibling, grand;
+
+	if (leaf < 0)
+		return false;
+	parent = t->nodes[leaf].parent;
+	if (parent < 0) {
+		t->root = -1;
+		arcwm_dwindle_free_node(t, leaf);
+		return true;
+	}
+	sibling = (t->nodes[parent].left == leaf)
+			? t->nodes[parent].right : t->nodes[parent].left;
+	grand = t->nodes[parent].parent;
+	if (sibling >= 0)
+		t->nodes[sibling].parent = grand;
+	if (grand < 0) {
+		t->root = sibling;
+	} else if (t->nodes[grand].left == parent) {
+		t->nodes[grand].left = sibling;
+	} else {
+		t->nodes[grand].right = sibling;
+	}
+	arcwm_dwindle_free_node(t, leaf);
+	arcwm_dwindle_free_node(t, parent);
+	return true;
+}
+
+/* Split an existing leaf index into a split node containing the existing leaf
+ * and a new leaf for new_id. */
+static inline bool
+arcwm_dwindle_split_leaf(ArcwmDwindleTree *t, int target_idx, uintptr_t new_id,
+		bool horiz, bool insert_first, float ratio)
+{
+	int split_idx, new_leaf, parent;
+
+	if (!t || target_idx < 0 || !t->nodes[target_idx].used || !t->nodes[target_idx].is_leaf)
+		return false;
+	if (t->count + 2 > ARCWM_DWINDLE_MAX_NODES)
+		return false;
+
+	split_idx = arcwm_dwindle_alloc_node(t);
+	new_leaf = arcwm_dwindle_alloc_node(t);
+	if (split_idx < 0 || new_leaf < 0) {
+		if (split_idx >= 0)
+			arcwm_dwindle_free_node(t, split_idx);
+		if (new_leaf >= 0)
+			arcwm_dwindle_free_node(t, new_leaf);
+		return false;
+	}
+
+	parent = t->nodes[target_idx].parent;
+	t->nodes[new_leaf].is_leaf = true;
+	t->nodes[new_leaf].client_id = new_id;
+	t->nodes[new_leaf].parent = split_idx;
+
+	t->nodes[split_idx].is_leaf = false;
+	t->nodes[split_idx].horiz = horiz;
+	t->nodes[split_idx].ratio = arcwm_dwindle_clamp_ratio(ratio > 0.0f ? ratio : 0.5f);
+	t->nodes[split_idx].parent = parent;
+	if (insert_first) {
+		t->nodes[split_idx].left = new_leaf;
+		t->nodes[split_idx].right = target_idx;
+	} else {
+		t->nodes[split_idx].left = target_idx;
+		t->nodes[split_idx].right = new_leaf;
+	}
+
+	t->nodes[target_idx].parent = split_idx;
+	if (parent < 0) {
+		t->root = split_idx;
+	} else if (t->nodes[parent].left == target_idx) {
+		t->nodes[parent].left = split_idx;
+	} else {
+		t->nodes[parent].right = split_idx;
+	}
+	return true;
+}
+
+/* Hyprland-style insert: splits focus_id (or rightmost leaf if unset/missing)
+ * along the longer axis of that leaf's actual rectangle. */
+static inline bool
+arcwm_dwindle_tree_insert(ArcwmDwindleTree *t, uintptr_t id, uintptr_t focus_id,
+		ArcwmRect work_area, const ArcwmDwindleConfig *cfg)
+{
+	int target_idx;
+	ArcwmRect target_box;
+	float def_ratio = cfg && cfg->default_ratio > 0.0f ? cfg->default_ratio : 0.5f;
+	bool horiz;
+
+	if (!t || id == 0)
+		return false;
+	if (arcwm_dwindle_find_leaf(t, id) >= 0)
+		return true;
+	if (t->root < 0) {
+		int root = arcwm_dwindle_alloc_node(t);
+		if (root < 0)
+			return false;
+		t->nodes[root].is_leaf = true;
+		t->nodes[root].client_id = id;
+		t->nodes[root].parent = -1;
+		t->root = root;
+		return true;
+	}
+	target_idx = arcwm_dwindle_find_leaf(t, focus_id);
+	if (target_idx < 0)
+		target_idx = arcwm_dwindle_rightmost_leaf(t);
+	if (!arcwm_dwindle_leaf_rect(t, target_idx, work_area, cfg, &target_box))
+		target_box = arcwm_dwindle_inner_area(work_area, cfg);
+	horiz = arcwm_dwindle_split_horizontal(target_box, false, cfg);
+	return arcwm_dwindle_split_leaf(t, target_idx, id, horiz, false, def_ratio);
+}
+
+/* Drop/re-tile insert: removes id if present, then splits target_id on the
+ * quadrant/edge matching (drop_x, drop_y). Falls back to normal insert when
+ * target_id is 0 or missing. */
+static inline bool
+arcwm_dwindle_tree_insert_at(ArcwmDwindleTree *t, uintptr_t id, uintptr_t target_id,
+		ArcwmRect target_rect, int drop_x, int drop_y,
+		ArcwmRect work_area, const ArcwmDwindleConfig *cfg)
+{
+	int target_idx;
+	float def_ratio = cfg && cfg->default_ratio > 0.0f ? cfg->default_ratio : 0.5f;
+	bool horiz = true;
+	bool insert_first = false;
+
+	if (!t || id == 0)
+		return false;
+	arcwm_dwindle_tree_remove(t, id);
+	target_idx = (target_id != 0 && target_id != id)
+			? arcwm_dwindle_find_leaf(t, target_id) : -1;
+	if (target_idx < 0)
+		return arcwm_dwindle_tree_insert(t, id, 0, work_area, cfg);
+	arcwm_dwindle_drop_side(target_rect, drop_x, drop_y, &horiz, &insert_first);
+	return arcwm_dwindle_split_leaf(t, target_idx, id, horiz, insert_first, def_ratio);
+}
+
+/* Flip the split orientation (horizontal <-> vertical) of leaf id's parent split. */
+static inline bool
+arcwm_dwindle_tree_toggle_split(ArcwmDwindleTree *t, uintptr_t id)
+{
+	int leaf = arcwm_dwindle_find_leaf(t, id);
+	int parent;
+
+	if (leaf < 0)
+		return false;
+	parent = t->nodes[leaf].parent;
+	if (parent < 0)
+		return false;
+	t->nodes[parent].horiz = !t->nodes[parent].horiz;
+	return true;
+}
+
+/* Resize a tiled leaf by adjusting its nearest horizontal and vertical ancestor
+ * split ratios by pixel deltas (delta_x, delta_y). */
+static inline bool
+arcwm_dwindle_tree_resize_leaf(ArcwmDwindleTree *t, uintptr_t id,
+		int delta_x, int delta_y, ArcwmRect work_area, const ArcwmDwindleConfig *cfg)
+{
+	int leaf = arcwm_dwindle_find_leaf(t, id);
+	int cur, parent;
+	bool adjusted_x = false;
+	bool adjusted_y = false;
+
+	if (leaf < 0 || (delta_x == 0 && delta_y == 0))
+		return false;
+
+	cur = leaf;
+	while ((parent = t->nodes[cur].parent) >= 0 && (!adjusted_x || !adjusted_y)) {
+		bool is_horiz = t->nodes[parent].horiz;
+		bool is_left = (t->nodes[parent].left == cur);
+
+		if (is_horiz && !adjusted_x && delta_x != 0) {
+			ArcwmRect pbox;
+			float span, d;
+			if (arcwm_dwindle_leaf_rect(t, parent, work_area, cfg, &pbox)) {
+				span = pbox.width > 1 ? (float)pbox.width : 1.0f;
+				d = (float)delta_x / span;
+				if (!is_left)
+					d = -d;
+				t->nodes[parent].ratio = arcwm_dwindle_clamp_ratio(
+						t->nodes[parent].ratio + d);
+				adjusted_x = true;
+			}
+		} else if (!is_horiz && !adjusted_y && delta_y != 0) {
+			ArcwmRect pbox;
+			float span, d;
+			if (arcwm_dwindle_leaf_rect(t, parent, work_area, cfg, &pbox)) {
+				span = pbox.height > 1 ? (float)pbox.height : 1.0f;
+				d = (float)delta_y / span;
+				if (!is_left)
+					d = -d;
+				t->nodes[parent].ratio = arcwm_dwindle_clamp_ratio(
+						t->nodes[parent].ratio + d);
+				adjusted_y = true;
+			}
+		}
+		cur = parent;
+	}
+	return adjusted_x || adjusted_y;
+}
+
+/* Synchronize tree membership with the currently visible tiled client IDs.
+ * - Removes absent IDs (promoting their siblings cleanly).
+ * - Inserts newly visible IDs by splitting focused_id (or rightmost leaf). */
+static inline void
+arcwm_dwindle_tree_sync(ArcwmDwindleTree *t, ArcwmRect work_area,
+		const ArcwmDwindleConfig *cfg, const uintptr_t *visible_ids, size_t count,
+		uintptr_t focused_id)
+{
+	uintptr_t stale[ARCWM_DWINDLE_MAX_NODES];
+	size_t n_stale = 0;
+	int i;
+	size_t j;
+
+	if (!t)
+		return;
+	for (i = 0; i < ARCWM_DWINDLE_MAX_NODES; i++) {
+		uintptr_t cid;
+		bool found = false;
+		if (!t->nodes[i].used || !t->nodes[i].is_leaf)
+			continue;
+		cid = t->nodes[i].client_id;
+		for (j = 0; j < count; j++) {
+			if (visible_ids[j] == cid) {
+				found = true;
+				break;
+			}
+		}
+		if (!found && n_stale < ARCWM_DWINDLE_MAX_NODES)
+			stale[n_stale++] = cid;
+	}
+	for (j = 0; j < n_stale; j++)
+		arcwm_dwindle_tree_remove(t, stale[j]);
+
+	for (j = 0; j < count; j++) {
+		if (visible_ids[j] == 0)
+			continue;
+		if (arcwm_dwindle_find_leaf(t, visible_ids[j]) >= 0)
+			continue;
+		/* If a single new window opens, split focused_id; if several appear
+		 * simultaneously (e.g. startup), chain off the last inserted window. */
+		arcwm_dwindle_tree_insert(t, visible_ids[j], focused_id, work_area, cfg);
+		if (focused_id == 0 || arcwm_dwindle_find_leaf(t, focused_id) < 0)
+			focused_id = visible_ids[j];
+	}
+}
+
+static inline void
+arcwm_dwindle_walk(const ArcwmDwindleTree *t, int idx, ArcwmRect box,
+		int gaps_in, unsigned int bw,
+		ArcwmDwindleTreePlacement *out, size_t out_cap, size_t *written)
+{
+	ArcwmRect a, b;
+
+	if (idx < 0 || !t->nodes[idx].used || *written >= out_cap)
+		return;
+	if (t->nodes[idx].is_leaf) {
+		out[*written].id = t->nodes[idx].client_id;
+		out[*written].geom = box;
+		out[*written].border_px = bw;
+		(*written)++;
+		return;
+	}
+	arcwm_dwindle_split_rect(box, t->nodes[idx].horiz, t->nodes[idx].ratio,
+			gaps_in, &a, &b);
+	arcwm_dwindle_walk(t, t->nodes[idx].left, a, gaps_in, bw, out, out_cap, written);
+	arcwm_dwindle_walk(t, t->nodes[idx].right, b, gaps_in, bw, out, out_cap, written);
+}
+
+static inline size_t
+arcwm_dwindle_tree_layout(const ArcwmDwindleTree *t, ArcwmRect work_area,
+		const ArcwmDwindleConfig *cfg,
+		ArcwmDwindleTreePlacement *out, size_t out_cap)
+{
+	int n_leaves = arcwm_dwindle_leaf_count(t);
+	int gaps_in = cfg ? cfg->gaps_in : 0;
+	unsigned int base_bw = cfg ? cfg->border_px : 1;
+	bool smart = cfg ? cfg->smart_borders : true;
+	unsigned int bw;
+	ArcwmRect inner;
+	size_t written = 0;
+
+	if (!t || t->root < 0 || n_leaves == 0 || out_cap == 0)
+		return 0;
+	bw = arcwm_smart_border_width(smart, base_bw, n_leaves, false, false);
+	inner = arcwm_dwindle_inner_area(work_area, cfg);
+	arcwm_dwindle_walk(t, t->root, inner, gaps_in, bw, out, out_cap, &written);
+	return written;
+}
+
+/* Legacy stateless dwindle helper kept for API/test compatibility. */
 static inline size_t
 arcwm_dwindle_layout(ArcwmRect work_area, const ArcwmDwindleConfig *cfg,
 		const ArcwmDwindleInput *inputs, size_t count,
 		ArcwmDwindlePlacement *out, size_t out_cap)
 {
-	size_t tiled_idx[256];
-	size_t n = 0;
-	size_t i;
-	size_t written = 0;
-	int gaps_in = cfg ? cfg->gaps_in : 0;
-	int gaps_out = cfg ? cfg->gaps_out : 0;
-	unsigned int base_bw = cfg ? cfg->border_px : 1;
-	unsigned int bw;
-	bool smart = cfg ? cfg->smart_borders : true;
-	float def_ratio = cfg && cfg->default_ratio > 0.0f
-			? arcwm_dwindle_clamp_ratio(cfg->default_ratio) : 0.5f;
-	ArcwmRect rem;
+	ArcwmDwindleTree tree;
+	ArcwmDwindleTreePlacement placements[256];
+	uintptr_t ids[256];
+	size_t n = 0, i, placed, last_tiled = 0;
 
-	if (gaps_in < 0)
-		gaps_in = 0;
-	if (gaps_out < 0)
-		gaps_out = 0;
-
+	arcwm_dwindle_tree_init(&tree);
 	for (i = 0; i < count && n < 256; i++) {
 		if (inputs[i].is_floating || inputs[i].is_fullscreen || inputs[i].is_unmanaged)
 			continue;
-		tiled_idx[n++] = i;
+		ids[n] = (uintptr_t)(i + 1);
+		arcwm_dwindle_tree_insert(&tree, ids[n], n > 0 ? ids[n - 1] : 0, work_area, cfg);
+		if (n > 0) {
+			int leaf = arcwm_dwindle_find_leaf(&tree, ids[n]);
+			if (leaf >= 0 && tree.nodes[leaf].parent >= 0) {
+				if (inputs[last_tiled].split_ratio > 0.0f)
+					tree.nodes[tree.nodes[leaf].parent].ratio =
+							arcwm_dwindle_clamp_ratio(inputs[last_tiled].split_ratio);
+				if (inputs[last_tiled].split_flipped)
+					tree.nodes[tree.nodes[leaf].parent].horiz =
+							!tree.nodes[tree.nodes[leaf].parent].horiz;
+			}
+		}
+		last_tiled = i;
+		n++;
 	}
 	if (n == 0 || out_cap == 0)
 		return 0;
-
-	rem.x = work_area.x + gaps_out;
-	rem.y = work_area.y + gaps_out;
-	rem.width = work_area.width - 2 * gaps_out;
-	rem.height = work_area.height - 2 * gaps_out;
-	if (rem.width < 1)
-		rem.width = 1;
-	if (rem.height < 1)
-		rem.height = 1;
-
-	bw = arcwm_smart_border_width(smart, base_bw, (int)n, false, false);
-
-	for (i = 0; i < n && written < out_cap; i++) {
-		const ArcwmDwindleInput *in = &inputs[tiled_idx[i]];
-		float ratio;
-		bool horiz;
-		ArcwmRect cur;
-
-		if (i == n - 1) {
-			out[written].id = in->id;
-			out[written].geom = rem;
-			out[written].border_px = bw;
-			written++;
-			break;
-		}
-
-		ratio = in->split_ratio > 0.0f
-				? arcwm_dwindle_clamp_ratio(in->split_ratio) : def_ratio;
-		horiz = arcwm_dwindle_split_horizontal(rem, in->split_flipped, cfg);
-
-		cur = rem;
-		if (horiz) {
-			int usable = rem.width - gaps_in;
-			int w1 = usable > 1 ? (int)((float)usable * ratio + 0.5f) : 1;
-			if (w1 < 1)
-				w1 = 1;
-			if (usable > 1 && w1 >= usable)
-				w1 = usable - 1;
-			cur.width = w1;
-			rem.x += w1 + gaps_in;
-			rem.width = usable > 1 ? usable - w1 : 1;
-		} else {
-			int usable = rem.height - gaps_in;
-			int h1 = usable > 1 ? (int)((float)usable * ratio + 0.5f) : 1;
-			if (h1 < 1)
-				h1 = 1;
-			if (usable > 1 && h1 >= usable)
-				h1 = usable - 1;
-			cur.height = h1;
-			rem.y += h1 + gaps_in;
-			rem.height = usable > 1 ? usable - h1 : 1;
-		}
-
-		out[written].id = in->id;
-		out[written].geom = cur;
-		out[written].border_px = bw;
-		written++;
+	placed = arcwm_dwindle_tree_layout(&tree, work_area, cfg, placements,
+			out_cap < 256 ? out_cap : 256);
+	for (i = 0; i < placed; i++) {
+		size_t orig = (size_t)placements[i].id - 1;
+		out[i].id = inputs[orig].id;
+		out[i].geom = placements[i].geom;
+		out[i].border_px = placements[i].border_px;
 	}
-
-	return written;
+	return placed;
 }
 
 /* Compute shrunk floating geometry when dragging a tiled window out.

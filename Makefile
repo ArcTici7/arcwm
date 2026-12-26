@@ -19,7 +19,7 @@ LDLIBS    = `$(PKG_CONFIG) --libs $(PKGS)` $(FX_LIBS) $(WLR_LIBS) -lm $(LIBS)
 all: dwl arctl
 arctl: arctl.c config.mk
 	$(CC) arctl.c -D_POSIX_C_SOURCE=200809L $(CFLAGS) $(LDFLAGS) -o $@
-dwl: dwl.c arcwm_input.h arcwm_config.h arcwm_ipc.h arcwm_dwindle.h arcwm_config.h arcwm_throttle.h \
+dwl: dwl.c arcwm_input.h arcwm_config.h arcwm_ipc.h arcwm_dwindle.h arcwm_throttle.h \
 	arcwm_throttle_core.h client.h config.h ime.h util.h config.mk cursor-shape-v1-protocol.h \
 	ext-image-copy-capture-v1-protocol.h \
 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \

@@ -48,7 +48,7 @@ ipc_clients(FILE *f)
 				c->isfloating ? "true" : "false",
 				c->isfullscreen ? "true" : "false",
 				c == focused ? "true" : "false",
-				c->tearing_rule ? "true" : "false",
+				c->tearing_rule > 0 ? "true" : "false",
 				c->adaptive_sync_rule,
 				c->background_max_fps,
 				c->geom.x, c->geom.y, c->geom.width, c->geom.height);
@@ -140,7 +140,7 @@ ipc_tearing(FILE *f)
 				m->tearing_requested ? "true" : "false",
 				m->tearing_hint_async ? "true" : "false",
 				arcwm_tearing_enabled ? "true" : "false",
-				(fs && fs->tearing_rule) ? "true" : "false");
+				(fs && fs->tearing_rule > 0) ? "true" : "false");
 		ipc_string(f, fs ? client_get_appid(fs) : "");
 		fprintf(f, ", \"frames_torn\": %llu, \"frames_vsync\": %llu}",
 				(unsigned long long)m->tearing_frames,

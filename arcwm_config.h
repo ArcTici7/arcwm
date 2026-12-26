@@ -472,7 +472,7 @@ static inline int
 arcwm_set_bind(ArcwmConfig *cfg, char *k, const char *v)
 {
 	static const char *const plain[] = {"close", "quit", "reload", "none",
-		"toggle_floating", "toggle_fullscreen", "focus_next", "focus_prev"};
+		"toggle_floating", "toggle_fullscreen", "toggle_split", "focus_next", "focus_prev"};
 	ArcwmBind *b;
 	char chord[96], value[288], *part, *plus, *space;
 	size_t i, len = strlen(k);

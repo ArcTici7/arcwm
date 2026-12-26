@@ -191,6 +191,130 @@ static void test_drag_float_and_rule_matching(void) {
 	printf("[PASS] drag_float_and_rule_matching (clamp, shrink, substring match)\n");
 }
 
+
+static ArcwmRect find_rect(const ArcwmDwindleTreePlacement *out, size_t n, uintptr_t id) {
+	size_t i;
+	ArcwmRect empty = {0, 0, 0, 0};
+	for (i = 0; i < n; i++) {
+		if (out[i].id == id)
+			return out[i].geom;
+	}
+	assert(0 && "id not found in placement list");
+	return empty;
+}
+
+static void test_dwindle_bsp_tree(void) {
+	ArcwmDwindleTree tree;
+	ArcwmDwindleConfig cfg = {
+		.gaps_in = 0,
+		.gaps_out = 0,
+		.border_px = 2,
+		.smart_borders = true,
+		.default_ratio = 0.5f,
+	};
+	ArcwmRect area = {0, 0, 1920, 1080};
+	ArcwmDwindleTreePlacement out[16];
+	ArcwmRect a, b, c, d;
+	size_t n;
+	bool horiz = false, first = false;
+	uintptr_t ids[4];
+
+	arcwm_dwindle_tree_init(&tree);
+
+	/* 1. First window fills whole work area with smart border = 0 */
+	assert(arcwm_dwindle_tree_insert(&tree, 1, 0, area, &cfg));
+	n = arcwm_dwindle_tree_layout(&tree, area, &cfg, out, 16);
+	assert(n == 1 && out[0].border_px == 0);
+	a = find_rect(out, n, 1);
+	assert(a.width == 1920 && a.height == 1080);
+
+	/* 2. Opening window 2 splits wide window 1 horizontally (side-by-side) */
+	assert(arcwm_dwindle_tree_insert(&tree, 2, 1, area, &cfg));
+	n = arcwm_dwindle_tree_layout(&tree, area, &cfg, out, 16);
+	assert(n == 2 && out[0].border_px == 2);
+	a = find_rect(out, n, 1);
+	b = find_rect(out, n, 2);
+	assert(a.x == 0 && a.width == 960 && b.x == 960 && b.width == 960);
+
+	/* 3. Focusing window 1 and opening window 3 splits WINDOW 1 (tall -> stacked!),
+	 *    NOT window 2 (proving Hyprland-style focused-leaf BSP, not linear spiral). */
+	assert(arcwm_dwindle_tree_insert(&tree, 3, 1, area, &cfg));
+	n = arcwm_dwindle_tree_layout(&tree, area, &cfg, out, 16);
+	assert(n == 3);
+	a = find_rect(out, n, 1);
+	b = find_rect(out, n, 2);
+	c = find_rect(out, n, 3);
+	assert(a.x == 0 && a.y == 0 && a.width == 960 && a.height == 540);
+	assert(c.x == 0 && c.y == 540 && c.width == 960 && c.height == 540);
+	assert(b.x == 960 && b.y == 0 && b.width == 960 && b.height == 1080);
+
+	/* 4. toggle_split flips parent of focused window 1 (stacked <-> side-by-side) */
+	assert(arcwm_dwindle_tree_toggle_split(&tree, 1));
+	n = arcwm_dwindle_tree_layout(&tree, area, &cfg, out, 16);
+	a = find_rect(out, n, 1);
+	c = find_rect(out, n, 3);
+	assert(a.x == 0 && a.width == 480 && a.height == 1080);
+	assert(c.x == 480 && c.width == 480 && c.height == 1080);
+
+	/* 5. Removing window 3 promotes window 1 back to left half without disturbing 2 */
+	assert(arcwm_dwindle_tree_remove(&tree, 3));
+	n = arcwm_dwindle_tree_layout(&tree, area, &cfg, out, 16);
+	assert(n == 2);
+	a = find_rect(out, n, 1);
+	b = find_rect(out, n, 2);
+	assert(a.width == 960 && a.height == 1080 && b.width == 960);
+
+	/* 6. Drop-side quadrant detection (left, right, top, bottom) */
+	arcwm_dwindle_drop_side((ArcwmRect){0, 0, 1000, 1000}, 100, 500, &horiz, &first);
+	assert(horiz && first);
+	arcwm_dwindle_drop_side((ArcwmRect){0, 0, 1000, 1000}, 900, 500, &horiz, &first);
+	assert(horiz && !first);
+	arcwm_dwindle_drop_side((ArcwmRect){0, 0, 1000, 1000}, 500, 100, &horiz, &first);
+	assert(!horiz && first);
+	arcwm_dwindle_drop_side((ArcwmRect){0, 0, 1000, 1000}, 500, 900, &horiz, &first);
+	assert(!horiz && !first);
+
+	/* 7. Drag-and-drop re-tile: drag 1 onto TOP half of 2 -> 1 goes above 2 */
+	assert(arcwm_dwindle_tree_insert_at(&tree, 1, 2, b, b.x + b.width / 2, b.y + 50, area, &cfg));
+	n = arcwm_dwindle_tree_layout(&tree, area, &cfg, out, 16);
+	assert(n == 2);
+	a = find_rect(out, n, 1);
+	b = find_rect(out, n, 2);
+	assert(a.y == 0 && a.height == 540 && a.width == 1920);
+	assert(b.y == 540 && b.height == 540 && b.width == 1920);
+
+	/* 8. In-place tiled resize adjusts vertical split ratio cleanly */
+	assert(arcwm_dwindle_tree_resize_leaf(&tree, 1, 0, 108, area, &cfg));
+	n = arcwm_dwindle_tree_layout(&tree, area, &cfg, out, 16);
+	a = find_rect(out, n, 1);
+	b = find_rect(out, n, 2);
+	assert(a.height > 620 && a.height < 670);
+	assert(a.height + b.height == 1080);
+
+	/* 9. Sync removes stale windows and inserts new ones splitting focus_id */
+	ids[0] = 1; ids[1] = 2; ids[2] = 4;
+	arcwm_dwindle_tree_sync(&tree, area, &cfg, ids, 3, 2);
+	n = arcwm_dwindle_tree_layout(&tree, area, &cfg, out, 16);
+	assert(n == 3);
+	d = find_rect(out, n, 4);
+	assert(d.width > 0 && d.height > 0);
+	ids[0] = 4;
+	arcwm_dwindle_tree_sync(&tree, area, &cfg, ids, 1, 4);
+	n = arcwm_dwindle_tree_layout(&tree, area, &cfg, out, 16);
+	assert(n == 1 && out[0].border_px == 0);
+	assert(tree.count == 1);
+
+	/* 10. Config parser accepts toggle_split bind */
+	{
+		ArcwmConfig ac;
+		arcwm_config_defaults(&ac);
+		assert(arcwm_config_parse_string(&ac, "[binds]\nSUPER+j = \"toggle_split\"\n", NULL, NULL, 0) == 0);
+		assert(ac.bind_count == 1 && strcmp(ac.binds[0].action, "toggle_split") == 0);
+	}
+
+	printf("[PASS] dwindle_bsp_tree (focused split, sibling promote, drop retile, toggle_split, resize)\n");
+}
+
 int main(void) {
 	test_smart_borders();
 	test_dwindle_single_and_split();
@@ -198,6 +322,7 @@ int main(void) {
 	test_config_parser_and_includes();
 	test_include_cycle_detection();
 	test_drag_float_and_rule_matching();
-	printf("\nAll 6 ArcWM headless C test suites passed.\n");
+	test_dwindle_bsp_tree();
+	printf("\nAll 7 ArcWM headless C test suites passed.\n");
 	return 0;
 }
