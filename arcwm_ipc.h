@@ -129,7 +129,7 @@ ipc_request(int fd, uint32_t mask, void *data)
 			ipc_outputs(f);
 		else if (!strcmp(cmd, "effects"))
 			ipc_effects(f, arg);
-		else if (!strcmp(cmd, "version"))
+		else if (!strcmp(cmd, "version")) {
 			fprintf(f, "{\"version\": \"%s\", \"safe_mode\": %s, \"effects\": %s, "
 					"\"config_loaded\": %s, \"config_path\": ",
 					VERSION, arcwm_safe_mode ? "true" : "false",
@@ -137,7 +137,7 @@ ipc_request(int fd, uint32_t mask, void *data)
 					arcwm_config_loaded ? "true" : "false");
 			ipc_string(f, arcwm_config_path);
 			fputs("}\n", f);
-		else
+		} else
 			fputs("{\"error\": \"unknown command\"}\n", f);
 		fclose(f);
 		if (send(fd, reply, len, MSG_NOSIGNAL) < 0)
