@@ -183,6 +183,11 @@ static void test_drag_float_and_rule_matching(void) {
 	strcpy(r.title, "Counter-Strike");
 	assert(arcwm_rule_matches(&r, "steam_app_730", "Counter-Strike 2"));
 	assert(!arcwm_rule_matches(&r, "steam_app_730", "Terraria"));
+	{
+		char path[256];
+		if (arcwm_config_default_path(path, sizeof(path)) == 0)
+			assert(strstr(path, "/arcwm/config.toml") != NULL);
+	}
 	printf("[PASS] drag_float_and_rule_matching (clamp, shrink, substring match)\n");
 }
 

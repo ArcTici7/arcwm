@@ -87,6 +87,69 @@ ipc_outputs(FILE *f)
 	fputs("\n]\n", f);
 }
 
+static Client *
+ipc_fullscreen_on(Monitor *m)
+{
+	Client *c;
+	wl_list_for_each(c, &fstack, flink) {
+		if (VISIBLEON(c, m) && c->isfullscreen)
+			return c;
+	}
+	return NULL;
+}
+
+static void
+ipc_ds(FILE *f)
+{
+	Monitor *m;
+	const char *sep = "";
+
+	fputc('[', f);
+	wl_list_for_each(m, &mons, link) {
+		Client *fs = ipc_fullscreen_on(m);
+		fprintf(f, "%s\n {\"name\": ", sep);
+		ipc_string(f, m->wlr_output->name);
+		fprintf(f, ", \"engaged\": %s, \"config_enabled\": %s, "
+				"\"fullscreen_client\": ",
+				m->ds_engaged ? "true" : "false",
+				arcwm_direct_scanout ? "true" : "false");
+		ipc_string(f, fs ? client_get_appid(fs) : "");
+		fprintf(f, ", \"frames_engaged\": %llu, \"frames_composited\": %llu}",
+				(unsigned long long)m->ds_frames,
+				(unsigned long long)m->composited_frames);
+		sep = ",";
+	}
+	fputs("\n]\n", f);
+}
+
+static void
+ipc_tearing(FILE *f)
+{
+	Monitor *m;
+	const char *sep = "";
+
+	fputc('[', f);
+	wl_list_for_each(m, &mons, link) {
+		Client *fs = ipc_fullscreen_on(m);
+		fprintf(f, "%s\n {\"name\": ", sep);
+		ipc_string(f, m->wlr_output->name);
+		fprintf(f, ", \"engaged\": %s, \"requested\": %s, "
+				"\"client_hint_async\": %s, \"config_enabled\": %s, "
+				"\"rule_enabled\": %s, \"fullscreen_client\": ",
+				m->tearing_engaged ? "true" : "false",
+				m->tearing_requested ? "true" : "false",
+				m->tearing_hint_async ? "true" : "false",
+				arcwm_tearing_enabled ? "true" : "false",
+				(fs && fs->tearing_rule) ? "true" : "false");
+		ipc_string(f, fs ? client_get_appid(fs) : "");
+		fprintf(f, ", \"frames_torn\": %llu, \"frames_vsync\": %llu}",
+				(unsigned long long)m->tearing_frames,
+				(unsigned long long)m->vsync_frames);
+		sep = ",";
+	}
+	fputs("\n]\n", f);
+}
+
 static void
 ipc_effects(FILE *f, const char *arg)
 {
@@ -127,6 +190,10 @@ ipc_request(int fd, uint32_t mask, void *data)
 			ipc_clients(f);
 		else if (!strcmp(cmd, "outputs"))
 			ipc_outputs(f);
+		else if (!strcmp(cmd, "ds"))
+			ipc_ds(f);
+		else if (!strcmp(cmd, "tearing"))
+			ipc_tearing(f);
 		else if (!strcmp(cmd, "effects"))
 			ipc_effects(f, arg);
 		else if (!strcmp(cmd, "version")) {

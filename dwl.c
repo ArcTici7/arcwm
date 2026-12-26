@@ -20,6 +20,7 @@
 #include <wlr/backend/libinput.h>
 #include <wlr/interfaces/wlr_output.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/swapchain.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_alpha_modifier_v1.h>
 #include <wlr/types/wlr_compositor.h>
@@ -60,6 +61,7 @@
 #include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/types/wlr_single_pixel_buffer_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_tearing_control_v1.h>
 #include <wlr/types/wlr_viewporter.h>
 #include <wlr/types/wlr_virtual_keyboard_v1.h>
 #include <wlr/types/wlr_virtual_pointer_v1.h>
@@ -242,6 +244,14 @@ struct Monitor {
 	int nmaster;
 	char ltsymbol[16];
 	int asleep;
+	int ds_engaged;
+	int tearing_engaged;
+	int tearing_requested;
+	int tearing_hint_async;
+	uint64_t ds_frames;
+	uint64_t composited_frames;
+	uint64_t tearing_frames;
+	uint64_t vsync_frames;
 };
 
 typedef struct {
@@ -445,6 +455,7 @@ static struct wlr_renderer *drw;
 static struct wlr_allocator *alloc;
 static struct wl_event_source *recreate_renderer_idle;
 static struct wlr_compositor *compositor;
+static struct wlr_tearing_control_manager_v1 *tearing_control_mgr;
 static struct wlr_session *session;
 
 static struct wlr_xdg_shell *xdg_shell;
@@ -2960,16 +2971,62 @@ refocuspointer(void *data)
 void
 rendermon(struct wl_listener *listener, void *data)
 {
-	/* This function is called every time an output is ready to display a frame,
-	 * generally at the output's refresh rate (e.g. 60Hz). */
 	Monitor *m = wl_container_of(listener, m, frame);
 	struct timespec now;
+	struct wlr_output_state pending;
+	Client *fs = NULL, *c;
+	int hint_async = 0;
+	int want_tearing = 0;
 
-	if (!wlr_scene_output_needs_frame(m->scene_output)) {
+	if (!wlr_scene_output_needs_frame(m->scene_output))
 		return;
+
+	wl_list_for_each(c, &fstack, flink) {
+		if (VISIBLEON(c, m) && c->isfullscreen) {
+			fs = c;
+			break;
+		}
+	}
+	if (fs && tearing_control_mgr) {
+		struct wlr_surface *surf = client_surface(fs);
+		if (surf && wlr_tearing_control_manager_v1_surface_hint_from_surface(
+				tearing_control_mgr, surf)
+				== WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC)
+			hint_async = 1;
+		want_tearing = hint_async && (arcwm_tearing_enabled || fs->tearing_rule);
 	}
 
-	wlr_scene_output_commit(m->scene_output, NULL);
+	wlr_output_state_init(&pending);
+	if (wlr_scene_output_build_state(m->scene_output, &pending, NULL)) {
+		int committed_tearing = 0;
+		if (want_tearing) {
+			pending.tearing_page_flip = true;
+			if (wlr_output_test_state(m->wlr_output, &pending))
+				committed_tearing = 1;
+			else
+				pending.tearing_page_flip = false;
+		}
+		if (wlr_output_commit_state(m->wlr_output, &pending)) {
+			int ds = 0;
+			if ((pending.committed & WLR_OUTPUT_STATE_BUFFER) && pending.buffer) {
+				ds = !m->wlr_output->swapchain
+					|| !wlr_swapchain_has_buffer(m->wlr_output->swapchain, pending.buffer);
+			}
+			m->ds_engaged = ds;
+			if (ds)
+				m->ds_frames++;
+			else
+				m->composited_frames++;
+			m->tearing_hint_async = hint_async;
+			m->tearing_requested = want_tearing;
+			m->tearing_engaged = committed_tearing;
+			if (committed_tearing)
+				m->tearing_frames++;
+			else
+				m->vsync_frames++;
+		}
+	}
+	wlr_output_state_finish(&pending);
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	wlr_scene_output_send_frame_done(m->scene_output, &now);
 }
@@ -3520,6 +3577,7 @@ setup(void)
 	text_input_manager = wlr_text_input_manager_v3_create(dpy);
 	input_method_relay = input_method_relay_create();
 
+	tearing_control_mgr = wlr_tearing_control_manager_v1_create(dpy, 1);
 	arcwm_load_config(0);
 	arcwm_sighup_source = wl_event_loop_add_signal(event_loop, SIGHUP, arcwm_handle_sighup, NULL);
 	wl_global_create(dpy, &zdwl_ipc_manager_v2_interface, 2, NULL, dwl_ipc_manager_bind);

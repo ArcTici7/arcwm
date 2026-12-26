@@ -18,7 +18,7 @@ main(int argc, char *argv[])
 	int fd, len, mlen, failed = 0, first = 1;
 
 	if (argc < 2 || argc > 3) {
-		fprintf(stderr, "usage: arctl clients|outputs|version|effects [on|off|toggle|status]\n");
+		fprintf(stderr, "usage: arctl clients|outputs|ds|tearing|version|effects [on|off|toggle|status]\n");
 		return 2;
 	}
 	mlen = argc == 3

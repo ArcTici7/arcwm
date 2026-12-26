@@ -450,7 +450,7 @@ arcwm_rule_matches(const ArcwmWinRule *r, const char *app_id, const char *title)
 	return r->app_id[0] != '\0' || r->title[0] != '\0';
 }
 
-/* Resolve default config path: $XDG_CONFIG_HOME/arcwm/arcwm.toml or ~/.config/arcwm/arcwm.toml. */
+/* Resolve default config path: $XDG_CONFIG_HOME/arcwm/config.toml or ~/.config/arcwm/config.toml. */
 static inline int
 arcwm_config_default_path(char *out, size_t out_size)
 {
@@ -461,9 +461,9 @@ arcwm_config_default_path(char *out, size_t out_size)
 	if (!out || out_size == 0)
 		return -1;
 	if (xdg && xdg[0] != '\0')
-		n = snprintf(out, out_size, "%s/arcwm/arcwm.toml", xdg);
+		n = snprintf(out, out_size, "%s/arcwm/config.toml", xdg);
 	else if (home && home[0] != '\0')
-		n = snprintf(out, out_size, "%s/.config/arcwm/arcwm.toml", home);
+		n = snprintf(out, out_size, "%s/.config/arcwm/config.toml", home);
 	else
 		return -1;
 	return (n >= 0 && (size_t)n < out_size) ? 0 : -1;
