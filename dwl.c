@@ -171,6 +171,7 @@ typedef struct {
 	int background_max_fps, split_flipped, tearing_rule, adaptive_sync_rule;
 	int drag_was_tiled;
 	float split_ratio;
+	float opacity;
 } Client;
 
 typedef struct {
@@ -591,8 +592,13 @@ static int arcwm_sloppyfocus = 1;
 static int arcwm_resize_tiled = 0;
 static int arcwm_resize_last_x = 0;
 static int arcwm_resize_last_y = 0;
+static int arcwm_debug_flag = 0;
+static struct wlr_scene_rect *arcwm_drop_preview = NULL;
+static Monitor *arcwm_preview_mon = NULL;
 static struct wl_event_source *arcwm_sighup_source;
 static void arcwm_apply_effects(void);
+static void arcwm_clear_drag_preview(void);
+static void arcwm_update_vrr_state(Monitor *m, Client *fs, struct wlr_output_state *pending);
 static ArcwmDwindleConfig arcwm_dwindle_cfg(void);
 static ArcwmDwindleTree *arcwm_dwindle_tree_for(Monitor *m);
 static Client *arcwm_find_tiled_at(Monitor *m, double x, double y, Client *exclude);
@@ -722,6 +728,7 @@ applyrules(Client *c)
 	c->background_max_fps = 0;
 	c->tearing_rule = -1;
 	c->adaptive_sync_rule = -1;
+	c->opacity = 1.0f;
 	if (!arcwm_safe_mode && arcwm_cfg.rule_count > 0) {
 		size_t ri;
 		for (ri = 0; ri < arcwm_cfg.rule_count; ri++) {
@@ -736,6 +743,10 @@ applyrules(Client *c)
 				c->background_max_fps = tr->background_max_fps;
 			if (tr->tearing >= 0)
 				c->tearing_rule = tr->tearing;
+			if (tr->fullscreen >= 0)
+				c->isfullscreen = tr->fullscreen;
+			if (tr->opacity >= 0.0f && tr->opacity <= 1.0f)
+				c->opacity = tr->opacity;
 			if (tr->adaptive_sync >= 0)
 				c->adaptive_sync_rule = tr->adaptive_sync;
 			if (tr->monitor[0] != '\0') {
@@ -981,12 +992,13 @@ buttonpress(struct wl_listener *listener, void *data)
 						ArcwmDwindleTree *dt = arcwm_dwindle_tree_for(selmon);
 						ArcwmDwindleConfig dcfg = arcwm_dwindle_cfg();
 						ArcwmRect area = { selmon->w.x, selmon->w.y, selmon->w.width, selmon->w.height };
-						if (dt)
+						if (dt && !arcwm_dwindle_tree_commit_placeholder(dt, (uintptr_t)dropped))
 							arcwm_dwindle_tree_insert_at(dt, (uintptr_t)dropped,
 								(uintptr_t)target, trect,
 								(int)round(cursor->x), (int)round(cursor->y),
 								area, &dcfg);
 					}
+					arcwm_clear_drag_preview();
 					if (selmon)
 						arrange(selmon);
 					if (oldmon && oldmon != selmon)
@@ -1142,6 +1154,8 @@ cleanupmon(struct wl_listener *listener, void *data)
 
 	closemon(m);
 	wlr_scene_node_destroy(&m->fullscreen_bg->node);
+	if (m == arcwm_preview_mon)
+		arcwm_clear_drag_preview();
 	wlr_scene_node_destroy(&m->blur->node);
 	free(m->dwindle_trees);
 	free(m);
@@ -2759,6 +2773,29 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 			ny = selmon->w.y + selmon->w.height - grabc->geom.height;
 		resize(grabc, (struct wlr_box){.x = nx, .y = ny,
 			.width = grabc->geom.width, .height = grabc->geom.height}, 1);
+		if (grabc && grabc->drag_was_tiled) {
+			if (arcwm_preview_mon && arcwm_preview_mon != selmon) {
+				Monitor *pm = arcwm_preview_mon;
+				arcwm_clear_drag_preview();
+				arrange(pm);
+			}
+			if (selmon && selmon->lt[selmon->sellt]->arrange == dwindle) {
+				ArcwmDwindleTree *dt = arcwm_dwindle_tree_for(selmon);
+				ArcwmDwindleConfig dcfg = arcwm_dwindle_cfg();
+				ArcwmRect area = { selmon->w.x, selmon->w.y, selmon->w.width, selmon->w.height };
+				int cx = (int)round(cursor->x);
+				int cy = (int)round(cursor->y);
+				Client *target = arcwm_find_tiled_at(selmon, cursor->x, cursor->y, grabc);
+				if (dt && target) {
+					ArcwmRect trect = { target->geom.x, target->geom.y, target->geom.width, target->geom.height };
+					if (arcwm_dwindle_tree_move_placeholder(dt, (uintptr_t)target,
+							trect, cx, cy, area, &dcfg)) {
+						arcwm_preview_mon = selmon;
+						arrange(selmon);
+					}
+				}
+			}
+		}
 		return;
 	} else if (cursor_mode == CurResize) {
 		if (arcwm_resize_tiled && grabc && grabc->mon) {
@@ -3114,6 +3151,7 @@ rendermon(struct wl_listener *listener, void *data)
 	}
 
 	wlr_output_state_init(&pending);
+	arcwm_update_vrr_state(m, fs, &pending);
 	if (wlr_scene_output_build_state(m->scene_output, &pending, NULL)) {
 		int committed_tearing = 0;
 		if (want_tearing) {
@@ -3244,6 +3282,8 @@ roundbuffer(struct wlr_scene_buffer *buffer, int sx, int sy, void *data)
 	wlr_scene_buffer_set_corner_radii(buffer, corner_radii_new(
 			top && left ? radius : 0, top && right ? radius : 0,
 			bottom && right ? radius : 0, bottom && left ? radius : 0));
+	wlr_scene_buffer_set_opacity(buffer,
+			(c->opacity > 0.0f && c->opacity < 1.0f) ? c->opacity : 1.0f);
 }
 
 void
@@ -3505,6 +3545,11 @@ setup(void)
 	root_bg = wlr_scene_rect_create(&scene->tree, 0, 0, rootcolor);
 	for (i = 0; i < NUM_LAYERS; i++)
 		layers[i] = wlr_scene_tree_create(&scene->tree);
+	{
+		static const float preview_col[4] = {0.22f, 0.74f, 0.97f, 0.22f};
+		arcwm_drop_preview = wlr_scene_rect_create(layers[LyrTile], 0, 0, preview_col);
+		wlr_scene_node_set_enabled(&arcwm_drop_preview->node, 0);
+	}
 	drag_icon = wlr_scene_tree_create(&scene->tree);
 	wlr_scene_node_place_below(&drag_icon->node, &layers[LyrBlock]->node);
 
@@ -3906,6 +3951,8 @@ arcwm_sync_runtime_from_cfg(void)
 	scene->WLR_PRIVATE.direct_scanout = arcwm_direct_scanout
 			&& !getenv("WLR_SCENE_DISABLE_DIRECT_SCANOUT");
 	arcwm_tearing_enabled = arcwm_cfg.tearing;
+	if (!arcwm_debug_flag)
+		wlr_log_init(arcwm_cfg.logs ? WLR_INFO : WLR_ERROR, NULL);
 }
 
 /* Add the [output."NAME"] settings for an output to a pending state */
@@ -4046,6 +4093,7 @@ arcwm_load_config(int reload)
 			c->background_max_fps = 0;
 			c->tearing_rule = -1;
 			c->adaptive_sync_rule = -1;
+			c->opacity = 1.0f;
 			if (!arcwm_safe_mode) {
 				for (ri = 0; ri < arcwm_cfg.rule_count; ri++) {
 					const ArcwmWinRule *tr = &arcwm_cfg.rules[ri];
@@ -4055,6 +4103,8 @@ arcwm_load_config(int reload)
 						c->background_max_fps = tr->background_max_fps;
 					if (tr->tearing >= 0)
 						c->tearing_rule = tr->tearing;
+					if (tr->opacity >= 0.0f && tr->opacity <= 1.0f)
+						c->opacity = tr->opacity;
 					if (tr->adaptive_sync >= 0)
 						c->adaptive_sync_rule = tr->adaptive_sync;
 				}
@@ -4095,6 +4145,50 @@ reloadconfig(const Arg *arg)
 	arcwm_autostart(1);
 }
 
+static void
+arcwm_clear_drag_preview(void)
+{
+	if (arcwm_preview_mon) {
+		ArcwmDwindleTree *dt = arcwm_dwindle_tree_for(arcwm_preview_mon);
+		if (dt)
+			arcwm_dwindle_tree_clear_placeholder(dt);
+		arcwm_preview_mon = NULL;
+	}
+	if (arcwm_drop_preview)
+		wlr_scene_node_set_enabled(&arcwm_drop_preview->node, 0);
+}
+
+static void
+arcwm_update_vrr_state(Monitor *m, Client *fs, struct wlr_output_state *pending)
+{
+	size_t i;
+	int out_vrr = -1;
+	int desired = -1;
+	int current;
+
+	if (!m || !m->wlr_output->adaptive_sync_supported)
+		return;
+	for (i = 0; i < arcwm_cfg.output_count; i++) {
+		if (!strcmp(arcwm_cfg.outputs[i].name, m->wlr_output->name)) {
+			out_vrr = arcwm_cfg.outputs[i].adaptive_sync;
+			break;
+		}
+	}
+	if (fs && fs->adaptive_sync_rule >= 0) {
+		desired = (fs->adaptive_sync_rule == ARCWM_VRR_ON
+				|| fs->adaptive_sync_rule == ARCWM_VRR_FULLSCREEN);
+	} else if (out_vrr == ARCWM_VRR_FULLSCREEN) {
+		desired = (fs != NULL);
+	} else if (out_vrr == ARCWM_VRR_ON || out_vrr == ARCWM_VRR_OFF) {
+		desired = (out_vrr == ARCWM_VRR_ON);
+	}
+	if (desired < 0)
+		return;
+	current = (m->wlr_output->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED);
+	if (desired != current)
+		wlr_output_state_set_adaptive_sync_enabled(pending, desired != 0);
+}
+
 static ArcwmDwindleConfig
 arcwm_dwindle_cfg(void)
 {
@@ -4104,6 +4198,7 @@ arcwm_dwindle_cfg(void)
 		.border_px = (unsigned int)arcwm_border_px_val,
 		.smart_borders = arcwm_smart_borders,
 		.default_ratio = 0.5f,
+		.preserve_split = arcwm_cfg.preserve_split,
 	};
 	return cfg;
 }
@@ -4150,8 +4245,12 @@ arcwm_togglesplit(const Arg *arg)
 	if (!sel || !selmon || sel->isfloating || sel->isfullscreen)
 		return;
 	dt = arcwm_dwindle_tree_for(selmon);
-	if (dt && arcwm_dwindle_tree_toggle_split(dt, (uintptr_t)sel))
-		arrange(selmon);
+	if (dt) {
+		ArcwmDwindleConfig dcfg = arcwm_dwindle_cfg();
+		ArcwmRect area = { selmon->w.x, selmon->w.y, selmon->w.width, selmon->w.height };
+		if (arcwm_dwindle_tree_toggle_split(dt, (uintptr_t)sel, area, &dcfg))
+			arrange(selmon);
+	}
 }
 
 void
@@ -4185,17 +4284,38 @@ dwindle(Monitor *m)
 			break;
 		}
 	}
+	if (m == arcwm_preview_mon && n < 256
+			&& arcwm_dwindle_find_leaf(dt, ARCWM_DWINDLE_PLACEHOLDER_ID) >= 0)
+		ids[n++] = ARCWM_DWINDLE_PLACEHOLDER_ID;
 	arcwm_dwindle_tree_sync(dt, area, &cfg, ids, n, focus_id);
 	placed = arcwm_dwindle_tree_layout(dt, area, &cfg, out, 256);
-	for (i = 0; i < placed; i++) {
-		Client *tc = (Client *)out[i].id;
-		tc->bw = out[i].border_px;
-		resize(tc, (struct wlr_box){
-			.x = out[i].geom.x,
-			.y = out[i].geom.y,
-			.width = out[i].geom.width,
-			.height = out[i].geom.height,
-		}, 0);
+	{
+		int saw_preview = 0;
+		for (i = 0; i < placed; i++) {
+			if (out[i].id == ARCWM_DWINDLE_PLACEHOLDER_ID) {
+				if (arcwm_drop_preview && m == arcwm_preview_mon) {
+					wlr_scene_node_set_position(&arcwm_drop_preview->node,
+							out[i].geom.x, out[i].geom.y);
+					wlr_scene_rect_set_size(arcwm_drop_preview,
+							out[i].geom.width, out[i].geom.height);
+					wlr_scene_node_set_enabled(&arcwm_drop_preview->node, 1);
+					saw_preview = 1;
+				}
+				continue;
+			}
+			{
+				Client *tc = (Client *)out[i].id;
+			tc->bw = out[i].border_px;
+			resize(tc, (struct wlr_box){
+				.x = out[i].geom.x,
+				.y = out[i].geom.y,
+				.width = out[i].geom.width,
+				.height = out[i].geom.height,
+			}, 0);
+			}
+		}
+		if (m == arcwm_preview_mon && !saw_preview && arcwm_drop_preview)
+			wlr_scene_node_set_enabled(&arcwm_drop_preview->node, 0);
 	}
 }
 
@@ -4374,6 +4494,7 @@ unmapnotify(struct wl_listener *listener, void *data)
 	if (c == grabc) {
 		cursor_mode = CurNormal;
 		arcwm_resize_tiled = 0;
+		arcwm_clear_drag_preview();
 		c->drag_was_tiled = 0;
 		grabc = NULL;
 	}
@@ -4841,8 +4962,10 @@ main(int argc, char *argv[])
 	while ((c = getopt(argc, argv, "s:hdvSC")) != -1) {
 		if (c == 's')
 			startup_cmd = optarg;
-		else if (c == 'd')
+		else if (c == 'd') {
 			log_level = WLR_DEBUG;
+			arcwm_debug_flag = 1;
+		}
 		else if (c == 'v')
 			die("arcwm " VERSION);
 		else if (c == 'C') {

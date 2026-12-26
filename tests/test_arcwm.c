@@ -249,7 +249,7 @@ static void test_dwindle_bsp_tree(void) {
 	assert(b.x == 960 && b.y == 0 && b.width == 960 && b.height == 1080);
 
 	/* 4. toggle_split flips parent of focused window 1 (stacked <-> side-by-side) */
-	assert(arcwm_dwindle_tree_toggle_split(&tree, 1));
+	assert(arcwm_dwindle_tree_toggle_split(&tree, 1, area, &cfg));
 	n = arcwm_dwindle_tree_layout(&tree, area, &cfg, out, 16);
 	a = find_rect(out, n, 1);
 	c = find_rect(out, n, 3);
@@ -310,6 +310,80 @@ static void test_dwindle_bsp_tree(void) {
 		arcwm_config_defaults(&ac);
 		assert(arcwm_config_parse_string(&ac, "[binds]\nSUPER+j = \"toggle_split\"\n", NULL, NULL, 0) == 0);
 		assert(ac.bind_count == 1 && strcmp(ac.binds[0].action, "toggle_split") == 0);
+	}
+
+
+	/* 11. Hyprland dynamic aspect-ratio re-orientation (preserve_split = false) */
+	{
+		ArcwmDwindleTree dy;
+		ArcwmRect tall_area = {0, 0, 800, 1200};
+		ArcwmRect wide_area = {0, 0, 1920, 1080};
+		ArcwmDwindleConfig dcfg = {
+			.gaps_in = 0, .gaps_out = 0, .border_px = 0,
+			.smart_borders = true, .default_ratio = 0.5f, .preserve_split = false,
+		};
+		ArcwmRect r1, r2;
+		arcwm_dwindle_tree_init(&dy);
+		assert(arcwm_dwindle_tree_insert(&dy, 1, 0, wide_area, &dcfg));
+		assert(arcwm_dwindle_tree_insert(&dy, 2, 1, wide_area, &dcfg));
+		/* Wide screen -> side-by-side */
+		n = arcwm_dwindle_tree_layout(&dy, wide_area, &dcfg, out, 16);
+		r1 = find_rect(out, n, 1); r2 = find_rect(out, n, 2);
+		assert(r1.width == 960 && r2.x == 960);
+		/* Same unlocked tree laid out in a tall box -> automatically stacks! */
+		n = arcwm_dwindle_tree_layout(&dy, tall_area, &dcfg, out, 16);
+		r1 = find_rect(out, n, 1); r2 = find_rect(out, n, 2);
+		assert(r1.height == 600 && r2.y == 600);
+		/* Locking split via toggle_split overrides dynamic re-orientation */
+		assert(arcwm_dwindle_tree_toggle_split(&dy, 1, tall_area, &dcfg));
+		n = arcwm_dwindle_tree_layout(&dy, tall_area, &dcfg, out, 16);
+		r1 = find_rect(out, n, 1); r2 = find_rect(out, n, 2);
+		assert(r1.width == 400 && r2.x == 400);
+	}
+
+	/* 12. Live drag placeholder rearranging + hysteresis + zero-jump commit */
+	{
+		ArcwmDwindleTree tr;
+		ArcwmRect ph, r2;
+		ArcwmDwindleConfig dcfg = {
+			.gaps_in = 0, .gaps_out = 0, .border_px = 0,
+			.smart_borders = true, .default_ratio = 0.5f, .preserve_split = false,
+		};
+		arcwm_dwindle_tree_init(&tr);
+		assert(arcwm_dwindle_tree_insert(&tr, 10, 0, area, &dcfg));
+		assert(arcwm_dwindle_tree_insert(&tr, 20, 10, area, &dcfg));
+		/* Remove 10 when drag begins so 20 expands to full screen */
+		assert(arcwm_dwindle_tree_remove(&tr, 10));
+		n = arcwm_dwindle_tree_layout(&tr, area, &dcfg, out, 16);
+		r2 = find_rect(out, n, 20);
+		assert(r2.width == 1920 && r2.height == 1080);
+		/* Drag cursor over TOP half of 20 -> live slot opens on top! */
+		assert(arcwm_dwindle_tree_move_placeholder(&tr, 20, r2, 960, 120, area, &dcfg));
+		n = arcwm_dwindle_tree_layout(&tr, area, &dcfg, out, 16);
+		ph = find_rect(out, n, ARCWM_DWINDLE_PLACEHOLDER_ID);
+		r2 = find_rect(out, n, 20);
+		assert(ph.y == 0 && ph.height == 540 && r2.y == 540 && r2.height == 540);
+		/* Hysteresis: cursor still inside open slot must NOT oscillate/change */
+		assert(!arcwm_dwindle_tree_move_placeholder(&tr, 20, r2, 960, 200, area, &dcfg));
+		/* Commit replaces placeholder with client 10 at exact same rect */
+		assert(arcwm_dwindle_tree_commit_placeholder(&tr, 10));
+		assert(arcwm_dwindle_find_leaf(&tr, ARCWM_DWINDLE_PLACEHOLDER_ID) < 0);
+		n = arcwm_dwindle_tree_layout(&tr, area, &dcfg, out, 16);
+		assert(find_rect(out, n, 10).height == 540 && find_rect(out, n, 10).y == 0);
+	}
+
+	/* 13. Config parser supports [dwindle] preserve_split and drops warnings for wired keys */
+	{
+		ArcwmConfig ac;
+		arcwm_config_defaults(&ac);
+		assert(arcwm_config_parse_string(&ac,
+			"[dwindle]\npreserve_split = true\n"
+			"[general]\nlogs = false\n"
+			"[output.\"DP-1\"]\nadaptive_sync = \"fullscreen\"\n"
+			"[[window_rule]]\nmatch = { app_id = \"mpv\" }\nfullscreen = true\nopacity = 0.9\n",
+			NULL, NULL, 0) == 0);
+		assert(ac.preserve_split == true && ac.logs == false);
+		assert(ac.warnings == 0);
 	}
 
 	printf("[PASS] dwindle_bsp_tree (focused split, sibling promote, drop retile, toggle_split, resize)\n");

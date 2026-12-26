@@ -1,10 +1,14 @@
 /* ArcWM native Hyprland-style dwindle layout engine (pure C, wlroots-free).
  *
- * Uses a real Binary Space Partition (BSP) tree per monitor/tag:
- *  - Opening a window splits the currently focused tiled leaf by its aspect ratio.
- *  - Closing or floating a window collapses its parent split and promotes its sibling.
- *  - Dropping a dragged window splits the target leaf on the half nearest the cursor.
- *  - Resizing a tiled window adjusts its nearest horizontal/vertical ancestor split ratio.
+ * Implements Hyprland's dwindle semantics:
+ *  - Binary split tree per monitor/tag where new windows split the focused leaf
+ *    along its longer axis (width >= height -> side-by-side, else stacked).
+ *  - Dynamic aspect-ratio re-orientation (preserve_split = false by default):
+ *    unlocked internal splits adapt to their box's aspect ratio as windows
+ *    open, close, or resize. toggle_split or explicit drag-drop locks a split.
+ *  - Live drag-and-drop placeholder leaf with hysteresis so windows behind a
+ *    dragged window rearrange live without flicker or oscillation.
+ *  - In-place ancestor split-ratio resizing for Alt+Right-Drag on tiled windows.
  *
  * Pure C (C90-friendly declarations) so it can be unit-tested headlessly
  * with gcc -Wall -Wextra -Werror before linking against dwl/wlroots. */
@@ -16,6 +20,7 @@
 #include <stdint.h>
 
 #define ARCWM_DWINDLE_MAX_NODES 512
+#define ARCWM_DWINDLE_PLACEHOLDER_ID (~(uintptr_t)0)
 
 typedef struct {
 	int x;
@@ -53,6 +58,7 @@ typedef struct {
 	float default_ratio;    /* default split factor, e.g. 0.5f */
 	bool force_vertical;    /* true = split top/bottom regardless of aspect */
 	bool force_horizontal;  /* true = split left/right regardless of aspect */
+	bool preserve_split;    /* false = Hyprland dynamic aspect-ratio split */
 } ArcwmDwindleConfig;
 
 typedef struct {
@@ -63,6 +69,7 @@ typedef struct {
 	int left;               /* first child (left or top) */
 	int right;              /* second child (right or bottom) */
 	bool horiz;             /* true = left|right split, false = top/bottom split */
+	bool split_locked;      /* true after toggle_split or explicit drag-drop */
 	float ratio;            /* fraction given to left child (0.1..0.9) */
 } ArcwmDwindleNode;
 
@@ -130,6 +137,18 @@ arcwm_dwindle_split_horizontal(ArcwmRect r, bool flipped,
 	return flipped ? !horiz : horiz;
 }
 
+/* Return the effective split orientation for an internal node given its box.
+ * When preserve_split is false (Hyprland default), unlocked nodes dynamically
+ * re-orient based on their current rectangle's aspect ratio. */
+static inline bool
+arcwm_dwindle_effective_horiz(const ArcwmDwindleNode *node, ArcwmRect box,
+		const ArcwmDwindleConfig *cfg)
+{
+	if (node->split_locked || (cfg && cfg->preserve_split))
+		return node->horiz;
+	return arcwm_dwindle_split_horizontal(box, false, cfg);
+}
+
 static inline void
 arcwm_dwindle_split_rect(ArcwmRect box, bool horiz, float ratio, int gaps_in,
 		ArcwmRect *out_first, ArcwmRect *out_second)
@@ -188,7 +207,13 @@ arcwm_dwindle_drop_side(ArcwmRect target, int cursor_x, int cursor_y,
 		*out_insert_first = horiz ? (dx < 0.0f) : (dy < 0.0f);
 }
 
-/* ---- BSP tree operations ---- */
+static inline bool
+arcwm_rect_contains(ArcwmRect r, int x, int y)
+{
+	return x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+}
+
+/* ---- BSP / Dwindle tree operations ---- */
 
 static inline void
 arcwm_dwindle_tree_init(ArcwmDwindleTree *t)
@@ -206,6 +231,7 @@ arcwm_dwindle_tree_init(ArcwmDwindleTree *t)
 		t->nodes[i].left = -1;
 		t->nodes[i].right = -1;
 		t->nodes[i].horiz = true;
+		t->nodes[i].split_locked = false;
 		t->nodes[i].ratio = 0.5f;
 	}
 }
@@ -223,6 +249,7 @@ arcwm_dwindle_alloc_node(ArcwmDwindleTree *t)
 			t->nodes[i].left = -1;
 			t->nodes[i].right = -1;
 			t->nodes[i].horiz = true;
+			t->nodes[i].split_locked = false;
 			t->nodes[i].ratio = 0.5f;
 			t->count++;
 			return i;
@@ -241,6 +268,7 @@ arcwm_dwindle_free_node(ArcwmDwindleTree *t, int idx)
 	t->nodes[idx].parent = -1;
 	t->nodes[idx].left = -1;
 	t->nodes[idx].right = -1;
+	t->nodes[idx].split_locked = false;
 	t->count--;
 }
 
@@ -306,8 +334,9 @@ arcwm_dwindle_leaf_rect(const ArcwmDwindleTree *t, int target_idx,
 	while (depth > 1) {
 		int p = path[depth - 1];
 		int child = path[depth - 2];
+		bool horiz = arcwm_dwindle_effective_horiz(&t->nodes[p], box, cfg);
 		ArcwmRect a, b;
-		arcwm_dwindle_split_rect(box, t->nodes[p].horiz, t->nodes[p].ratio,
+		arcwm_dwindle_split_rect(box, horiz, t->nodes[p].ratio,
 				gaps_in, &a, &b);
 		box = (child == t->nodes[p].left) ? a : b;
 		depth--;
@@ -353,7 +382,7 @@ arcwm_dwindle_tree_remove(ArcwmDwindleTree *t, uintptr_t id)
  * and a new leaf for new_id. */
 static inline bool
 arcwm_dwindle_split_leaf(ArcwmDwindleTree *t, int target_idx, uintptr_t new_id,
-		bool horiz, bool insert_first, float ratio)
+		bool horiz, bool insert_first, bool locked, float ratio)
 {
 	int split_idx, new_leaf, parent;
 
@@ -379,6 +408,7 @@ arcwm_dwindle_split_leaf(ArcwmDwindleTree *t, int target_idx, uintptr_t new_id,
 
 	t->nodes[split_idx].is_leaf = false;
 	t->nodes[split_idx].horiz = horiz;
+	t->nodes[split_idx].split_locked = locked;
 	t->nodes[split_idx].ratio = arcwm_dwindle_clamp_ratio(ratio > 0.0f ? ratio : 0.5f);
 	t->nodes[split_idx].parent = parent;
 	if (insert_first) {
@@ -401,7 +431,8 @@ arcwm_dwindle_split_leaf(ArcwmDwindleTree *t, int target_idx, uintptr_t new_id,
 }
 
 /* Hyprland-style insert: splits focus_id (or rightmost leaf if unset/missing)
- * along the longer axis of that leaf's actual rectangle. */
+ * along the longer axis of that leaf's actual rectangle. Split stays unlocked
+ * so preserve_split = false can dynamically re-orient when siblings close. */
 static inline bool
 arcwm_dwindle_tree_insert(ArcwmDwindleTree *t, uintptr_t id, uintptr_t focus_id,
 		ArcwmRect work_area, const ArcwmDwindleConfig *cfg)
@@ -431,12 +462,12 @@ arcwm_dwindle_tree_insert(ArcwmDwindleTree *t, uintptr_t id, uintptr_t focus_id,
 	if (!arcwm_dwindle_leaf_rect(t, target_idx, work_area, cfg, &target_box))
 		target_box = arcwm_dwindle_inner_area(work_area, cfg);
 	horiz = arcwm_dwindle_split_horizontal(target_box, false, cfg);
-	return arcwm_dwindle_split_leaf(t, target_idx, id, horiz, false, def_ratio);
+	return arcwm_dwindle_split_leaf(t, target_idx, id, horiz, false, false, def_ratio);
 }
 
 /* Drop/re-tile insert: removes id if present, then splits target_id on the
- * quadrant/edge matching (drop_x, drop_y). Falls back to normal insert when
- * target_id is 0 or missing. */
+ * quadrant/edge matching (drop_x, drop_y). Locks the dropped split orientation
+ * so the user's chosen side sticks. */
 static inline bool
 arcwm_dwindle_tree_insert_at(ArcwmDwindleTree *t, uintptr_t id, uintptr_t target_id,
 		ArcwmRect target_rect, int drop_x, int drop_y,
@@ -455,22 +486,95 @@ arcwm_dwindle_tree_insert_at(ArcwmDwindleTree *t, uintptr_t id, uintptr_t target
 	if (target_idx < 0)
 		return arcwm_dwindle_tree_insert(t, id, 0, work_area, cfg);
 	arcwm_dwindle_drop_side(target_rect, drop_x, drop_y, &horiz, &insert_first);
-	return arcwm_dwindle_split_leaf(t, target_idx, id, horiz, insert_first, def_ratio);
+	return arcwm_dwindle_split_leaf(t, target_idx, id, horiz, insert_first, true, def_ratio);
 }
 
-/* Flip the split orientation (horizontal <-> vertical) of leaf id's parent split. */
+/* Live drag-over-window rearranging with zero-oscillation hysteresis.
+ * Returns true if the placeholder moved and the caller should re-arrange. */
 static inline bool
-arcwm_dwindle_tree_toggle_split(ArcwmDwindleTree *t, uintptr_t id)
+arcwm_dwindle_tree_move_placeholder(ArcwmDwindleTree *t, uintptr_t target_id,
+		ArcwmRect target_rect, int cursor_x, int cursor_y,
+		ArcwmRect work_area, const ArcwmDwindleConfig *cfg)
+{
+	int ph_idx;
+	ArcwmRect ph_rect;
+	bool horiz = true;
+	bool insert_first = false;
+	int target_idx;
+
+	if (!t)
+		return false;
+	ph_idx = arcwm_dwindle_find_leaf(t, ARCWM_DWINDLE_PLACEHOLDER_ID);
+	if (ph_idx >= 0 && arcwm_dwindle_leaf_rect(t, ph_idx, work_area, cfg, &ph_rect)) {
+		if (arcwm_rect_contains(ph_rect, cursor_x, cursor_y))
+			return false; /* hysteresis: cursor is already inside the open slot */
+	}
+	if (target_id == 0 || target_id == ARCWM_DWINDLE_PLACEHOLDER_ID)
+		return false;
+	target_idx = arcwm_dwindle_find_leaf(t, target_id);
+	if (target_idx < 0)
+		return false;
+
+	arcwm_dwindle_drop_side(target_rect, cursor_x, cursor_y, &horiz, &insert_first);
+	if (ph_idx >= 0 && t->nodes[ph_idx].parent == t->nodes[target_idx].parent
+			&& t->nodes[ph_idx].parent >= 0) {
+		int p = t->nodes[ph_idx].parent;
+		bool cur_first = (t->nodes[p].left == ph_idx);
+		if (t->nodes[p].horiz == horiz && cur_first == insert_first
+				&& t->nodes[p].split_locked)
+			return false;
+	}
+	return arcwm_dwindle_tree_insert_at(t, ARCWM_DWINDLE_PLACEHOLDER_ID,
+			target_id, target_rect, cursor_x, cursor_y, work_area, cfg);
+}
+
+/* Commit the live drag placeholder directly into client_id (zero jump on drop). */
+static inline bool
+arcwm_dwindle_tree_commit_placeholder(ArcwmDwindleTree *t, uintptr_t client_id)
+{
+	int ph_idx;
+
+	if (!t || client_id == 0)
+		return false;
+	ph_idx = arcwm_dwindle_find_leaf(t, ARCWM_DWINDLE_PLACEHOLDER_ID);
+	if (ph_idx < 0)
+		return false;
+	arcwm_dwindle_tree_remove(t, client_id);
+	ph_idx = arcwm_dwindle_find_leaf(t, ARCWM_DWINDLE_PLACEHOLDER_ID);
+	if (ph_idx < 0)
+		return false;
+	t->nodes[ph_idx].client_id = client_id;
+	return true;
+}
+
+static inline bool
+arcwm_dwindle_tree_clear_placeholder(ArcwmDwindleTree *t)
+{
+	return arcwm_dwindle_tree_remove(t, ARCWM_DWINDLE_PLACEHOLDER_ID);
+}
+
+/* Flip the effective split orientation (horizontal <-> vertical) of leaf id's
+ * parent split and lock it so manual overrides persist. */
+static inline bool
+arcwm_dwindle_tree_toggle_split(ArcwmDwindleTree *t, uintptr_t id,
+		ArcwmRect work_area, const ArcwmDwindleConfig *cfg)
 {
 	int leaf = arcwm_dwindle_find_leaf(t, id);
 	int parent;
+	ArcwmRect pbox;
+	bool cur_horiz;
 
 	if (leaf < 0)
 		return false;
 	parent = t->nodes[leaf].parent;
 	if (parent < 0)
 		return false;
-	t->nodes[parent].horiz = !t->nodes[parent].horiz;
+	if (arcwm_dwindle_leaf_rect(t, parent, work_area, cfg, &pbox))
+		cur_horiz = arcwm_dwindle_effective_horiz(&t->nodes[parent], pbox, cfg);
+	else
+		cur_horiz = t->nodes[parent].horiz;
+	t->nodes[parent].horiz = !cur_horiz;
+	t->nodes[parent].split_locked = true;
 	return true;
 }
 
@@ -490,42 +594,37 @@ arcwm_dwindle_tree_resize_leaf(ArcwmDwindleTree *t, uintptr_t id,
 
 	cur = leaf;
 	while ((parent = t->nodes[cur].parent) >= 0 && (!adjusted_x || !adjusted_y)) {
-		bool is_horiz = t->nodes[parent].horiz;
+		ArcwmRect pbox;
+		bool is_horiz;
 		bool is_left = (t->nodes[parent].left == cur);
 
+		if (!arcwm_dwindle_leaf_rect(t, parent, work_area, cfg, &pbox))
+			break;
+		is_horiz = arcwm_dwindle_effective_horiz(&t->nodes[parent], pbox, cfg);
+
 		if (is_horiz && !adjusted_x && delta_x != 0) {
-			ArcwmRect pbox;
-			float span, d;
-			if (arcwm_dwindle_leaf_rect(t, parent, work_area, cfg, &pbox)) {
-				span = pbox.width > 1 ? (float)pbox.width : 1.0f;
-				d = (float)delta_x / span;
-				if (!is_left)
-					d = -d;
-				t->nodes[parent].ratio = arcwm_dwindle_clamp_ratio(
-						t->nodes[parent].ratio + d);
-				adjusted_x = true;
-			}
+			float span = pbox.width > 1 ? (float)pbox.width : 1.0f;
+			float d = (float)delta_x / span;
+			if (!is_left)
+				d = -d;
+			t->nodes[parent].ratio = arcwm_dwindle_clamp_ratio(
+					t->nodes[parent].ratio + d);
+			adjusted_x = true;
 		} else if (!is_horiz && !adjusted_y && delta_y != 0) {
-			ArcwmRect pbox;
-			float span, d;
-			if (arcwm_dwindle_leaf_rect(t, parent, work_area, cfg, &pbox)) {
-				span = pbox.height > 1 ? (float)pbox.height : 1.0f;
-				d = (float)delta_y / span;
-				if (!is_left)
-					d = -d;
-				t->nodes[parent].ratio = arcwm_dwindle_clamp_ratio(
-						t->nodes[parent].ratio + d);
-				adjusted_y = true;
-			}
+			float span = pbox.height > 1 ? (float)pbox.height : 1.0f;
+			float d = (float)delta_y / span;
+			if (!is_left)
+				d = -d;
+			t->nodes[parent].ratio = arcwm_dwindle_clamp_ratio(
+					t->nodes[parent].ratio + d);
+			adjusted_y = true;
 		}
 		cur = parent;
 	}
 	return adjusted_x || adjusted_y;
 }
 
-/* Synchronize tree membership with the currently visible tiled client IDs.
- * - Removes absent IDs (promoting their siblings cleanly).
- * - Inserts newly visible IDs by splitting focused_id (or rightmost leaf). */
+/* Synchronize tree membership with the currently visible tiled client IDs. */
 static inline void
 arcwm_dwindle_tree_sync(ArcwmDwindleTree *t, ArcwmRect work_area,
 		const ArcwmDwindleConfig *cfg, const uintptr_t *visible_ids, size_t count,
@@ -561,8 +660,6 @@ arcwm_dwindle_tree_sync(ArcwmDwindleTree *t, ArcwmRect work_area,
 			continue;
 		if (arcwm_dwindle_find_leaf(t, visible_ids[j]) >= 0)
 			continue;
-		/* If a single new window opens, split focused_id; if several appear
-		 * simultaneously (e.g. startup), chain off the last inserted window. */
 		arcwm_dwindle_tree_insert(t, visible_ids[j], focused_id, work_area, cfg);
 		if (focused_id == 0 || arcwm_dwindle_find_leaf(t, focused_id) < 0)
 			focused_id = visible_ids[j];
@@ -571,9 +668,11 @@ arcwm_dwindle_tree_sync(ArcwmDwindleTree *t, ArcwmRect work_area,
 
 static inline void
 arcwm_dwindle_walk(const ArcwmDwindleTree *t, int idx, ArcwmRect box,
-		int gaps_in, unsigned int bw,
+		const ArcwmDwindleConfig *cfg, unsigned int bw,
 		ArcwmDwindleTreePlacement *out, size_t out_cap, size_t *written)
 {
+	int gaps_in = cfg ? cfg->gaps_in : 0;
+	bool horiz;
 	ArcwmRect a, b;
 
 	if (idx < 0 || !t->nodes[idx].used || *written >= out_cap)
@@ -585,10 +684,10 @@ arcwm_dwindle_walk(const ArcwmDwindleTree *t, int idx, ArcwmRect box,
 		(*written)++;
 		return;
 	}
-	arcwm_dwindle_split_rect(box, t->nodes[idx].horiz, t->nodes[idx].ratio,
-			gaps_in, &a, &b);
-	arcwm_dwindle_walk(t, t->nodes[idx].left, a, gaps_in, bw, out, out_cap, written);
-	arcwm_dwindle_walk(t, t->nodes[idx].right, b, gaps_in, bw, out, out_cap, written);
+	horiz = arcwm_dwindle_effective_horiz(&t->nodes[idx], box, cfg);
+	arcwm_dwindle_split_rect(box, horiz, t->nodes[idx].ratio, gaps_in, &a, &b);
+	arcwm_dwindle_walk(t, t->nodes[idx].left, a, cfg, bw, out, out_cap, written);
+	arcwm_dwindle_walk(t, t->nodes[idx].right, b, cfg, bw, out, out_cap, written);
 }
 
 static inline size_t
@@ -597,7 +696,6 @@ arcwm_dwindle_tree_layout(const ArcwmDwindleTree *t, ArcwmRect work_area,
 		ArcwmDwindleTreePlacement *out, size_t out_cap)
 {
 	int n_leaves = arcwm_dwindle_leaf_count(t);
-	int gaps_in = cfg ? cfg->gaps_in : 0;
 	unsigned int base_bw = cfg ? cfg->border_px : 1;
 	bool smart = cfg ? cfg->smart_borders : true;
 	unsigned int bw;
@@ -608,7 +706,7 @@ arcwm_dwindle_tree_layout(const ArcwmDwindleTree *t, ArcwmRect work_area,
 		return 0;
 	bw = arcwm_smart_border_width(smart, base_bw, n_leaves, false, false);
 	inner = arcwm_dwindle_inner_area(work_area, cfg);
-	arcwm_dwindle_walk(t, t->root, inner, gaps_in, bw, out, out_cap, &written);
+	arcwm_dwindle_walk(t, t->root, inner, cfg, bw, out, out_cap, &written);
 	return written;
 }
 
@@ -632,12 +730,14 @@ arcwm_dwindle_layout(ArcwmRect work_area, const ArcwmDwindleConfig *cfg,
 		if (n > 0) {
 			int leaf = arcwm_dwindle_find_leaf(&tree, ids[n]);
 			if (leaf >= 0 && tree.nodes[leaf].parent >= 0) {
+				int p = tree.nodes[leaf].parent;
 				if (inputs[last_tiled].split_ratio > 0.0f)
-					tree.nodes[tree.nodes[leaf].parent].ratio =
-							arcwm_dwindle_clamp_ratio(inputs[last_tiled].split_ratio);
-				if (inputs[last_tiled].split_flipped)
-					tree.nodes[tree.nodes[leaf].parent].horiz =
-							!tree.nodes[tree.nodes[leaf].parent].horiz;
+					tree.nodes[p].ratio = arcwm_dwindle_clamp_ratio(
+							inputs[last_tiled].split_ratio);
+				if (inputs[last_tiled].split_flipped) {
+					tree.nodes[p].horiz = !tree.nodes[p].horiz;
+					tree.nodes[p].split_locked = true;
+				}
 			}
 		}
 		last_tiled = i;
@@ -656,10 +756,7 @@ arcwm_dwindle_layout(ArcwmRect work_area, const ArcwmDwindleConfig *cfg,
 	return placed;
 }
 
-/* Compute shrunk floating geometry when dragging a tiled window out.
- * Replicates Hyprland/MangoWM drag-to-float: shrinks to ~62% of tiled size
- * (clamped to readable bounds), centers horizontally under cursor, and clamps
- * inside work_area so the window never vanishes off-screen. */
+/* Compute shrunk floating geometry when dragging a tiled window out. */
 static inline ArcwmRect
 arcwm_drag_float_geom(ArcwmRect orig, ArcwmRect work_area, int cursor_x, int cursor_y)
 {

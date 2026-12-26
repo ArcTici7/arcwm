@@ -106,6 +106,8 @@ typedef struct {
 	int border_px;
 	int gaps_in;
 	int gaps_out;
+	/* [dwindle] */
+	bool preserve_split;
 	/* [animations] */
 	bool animations_enabled;
 	/* [misc] */
@@ -140,6 +142,7 @@ arcwm_config_defaults(ArcwmConfig *cfg)
 	cfg->border_px = 2;
 	cfg->gaps_in = 6;
 	cfg->gaps_out = 10;
+	cfg->preserve_split = false;
 	cfg->animations_enabled = true;
 	cfg->background_render = false;
 	cfg->throttle_hidden_only = true;
@@ -317,21 +320,17 @@ arcwm_set_rule(ArcwmConfig *cfg, ArcwmWinRule *r, const char *k, const char *v, 
 		ARCWM_WARN(cfg, line, "\"%s\" is not implemented yet", k);
 		return arcwm_get_string(v, r->content_type, sizeof(r->content_type)) ? 1 : -1;
 	}
-	if (!strcmp(k, "opacity")) {
-		ARCWM_WARN(cfg, line, "\"%s\" is not implemented yet", k);
+	if (!strcmp(k, "opacity"))
 		return arcwm_get_float(v, &r->opacity) ? 1 : -1;
-	}
-	if (!strcmp(k, "adaptive_sync")) {
-		ARCWM_WARN(cfg, line, "\"%s\" is not implemented yet", k);
+	if (!strcmp(k, "adaptive_sync"))
 		return arcwm_get_vrr(v, &r->adaptive_sync) ? 1 : -1;
-	}
 
 	if (!strcmp(k, "floating"))
 		flag = &r->floating;
 	else if (!strcmp(k, "tearing"))
 		flag = &r->tearing;
 	else if (!strcmp(k, "fullscreen"))
-		later = k, flag = &r->fullscreen;
+		flag = &r->fullscreen;
 	else if (!strcmp(k, "maximize"))
 		later = k, flag = &r->maximize;
 	else if (!strcmp(k, "csd"))
@@ -563,10 +562,8 @@ arcwm_set_general(ArcwmConfig *cfg, const char *s, const char *k, const char *v,
 		if (!strcmp(k, "tearing")) return arcwm_set_bool(v, &cfg->tearing);
 		if (!strcmp(k, "direct_scanout")) return arcwm_set_bool(v, &cfg->direct_scanout);
 		if (!strcmp(k, "background_render")) return arcwm_set_bool(v, &cfg->background_render);
-		if (!strcmp(k, "logs")) {
-			ARCWM_WARN(cfg, line, "\"%s\" is not implemented yet", k);
+		if (!strcmp(k, "logs"))
 			return arcwm_set_bool(v, &cfg->logs);
-		}
 		if (!strcmp(k, "background_max_fps_mode")) {
 			if (strcmp(v, "\"hidden\"") && strcmp(v, "\"unfocused\""))
 				return -1;
@@ -575,6 +572,8 @@ arcwm_set_general(ArcwmConfig *cfg, const char *s, const char *k, const char *v,
 		}
 		return 0;
 	}
+	if (!strcmp(s, "dwindle") && !strcmp(k, "preserve_split"))
+		return arcwm_set_bool(v, &cfg->preserve_split);
 	if (!strcmp(s, "animations") && !strcmp(k, "enabled")) {
 		ARCWM_WARN(cfg, line, "animations are not implemented yet");
 		return arcwm_set_bool(v, &cfg->animations_enabled);
@@ -653,6 +652,7 @@ arcwm_config_parse_string(ArcwmConfig *cfg, const char *text,
 				}
 				cfg->output_count++;
 			} else if (strcmp(section, "general") && strcmp(section, "misc")
+					&& strcmp(section, "dwindle")
 					&& strcmp(section, "decoration") && strcmp(section, "animations")
 					&& strcmp(section, "xwayland") && strcmp(section, "input")
 					&& strcmp(section, "binds") && strcmp(section, "env")
@@ -695,12 +695,9 @@ arcwm_config_parse_string(ArcwmConfig *cfg, const char *text,
 		if (rule)
 			rc = !strcmp(key, "match") ? arcwm_set_match(cfg, rule, val, ln)
 					: arcwm_set_rule(cfg, rule, key, val, ln);
-		else if (output) {
+		else if (output)
 			rc = arcwm_set_output(output, key, val);
-			if (rc == 1 && output->adaptive_sync == ARCWM_VRR_FULLSCREEN
-					&& !strcmp(key, "adaptive_sync"))
-				ARCWM_WARN(cfg, ln, "\"fullscreen\" adaptive sync is not implemented yet");
-		} else if (!strcmp(section, "input"))
+		else if (!strcmp(section, "input"))
 			rc = arcwm_set_input(cfg, key, val);
 		else if (!strcmp(section, "binds"))
 			rc = arcwm_set_bind(cfg, key, val);
