@@ -4205,6 +4205,9 @@ arcwm_dwindle_cfg(void)
 		.smart_borders = arcwm_smart_borders,
 		.default_ratio = 0.5f,
 		.preserve_split = arcwm_cfg.preserve_split,
+		.has_cursor = true,
+		.cursor_x = (int)round(cursor->x),
+		.cursor_y = (int)round(cursor->y),
 	};
 	return cfg;
 }

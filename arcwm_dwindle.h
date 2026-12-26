@@ -59,6 +59,8 @@ typedef struct {
 	bool force_vertical;    /* true = split top/bottom regardless of aspect */
 	bool force_horizontal;  /* true = split left/right regardless of aspect */
 	bool preserve_split;    /* false = Hyprland dynamic aspect-ratio split */
+	bool has_cursor; /* new windows open on the cursor's half */
+	int cursor_x, cursor_y;
 } ArcwmDwindleConfig;
 
 typedef struct {
@@ -440,7 +442,7 @@ arcwm_dwindle_tree_insert(ArcwmDwindleTree *t, uintptr_t id, uintptr_t focus_id,
 	int target_idx;
 	ArcwmRect target_box;
 	float def_ratio = cfg && cfg->default_ratio > 0.0f ? cfg->default_ratio : 0.5f;
-	bool horiz;
+	bool horiz, first = false;
 
 	if (!t || id == 0)
 		return false;
@@ -462,7 +464,12 @@ arcwm_dwindle_tree_insert(ArcwmDwindleTree *t, uintptr_t id, uintptr_t focus_id,
 	if (!arcwm_dwindle_leaf_rect(t, target_idx, work_area, cfg, &target_box))
 		target_box = arcwm_dwindle_inner_area(work_area, cfg);
 	horiz = arcwm_dwindle_split_horizontal(target_box, false, cfg);
-	return arcwm_dwindle_split_leaf(t, target_idx, id, horiz, false, false, def_ratio);
+	if (cfg && cfg->has_cursor
+			&& cfg->cursor_x >= target_box.x && cfg->cursor_x < target_box.x + target_box.width
+			&& cfg->cursor_y >= target_box.y && cfg->cursor_y < target_box.y + target_box.height)
+		first = horiz ? cfg->cursor_x < target_box.x + target_box.width / 2
+				: cfg->cursor_y < target_box.y + target_box.height / 2;
+	return arcwm_dwindle_split_leaf(t, target_idx, id, horiz, first, false, def_ratio);
 }
 
 /* Drop/re-tile insert: removes id if present, then splits target_id on the
@@ -596,7 +603,6 @@ arcwm_dwindle_tree_resize_leaf(ArcwmDwindleTree *t, uintptr_t id,
 	while ((parent = t->nodes[cur].parent) >= 0 && (!adjusted_x || !adjusted_y)) {
 		ArcwmRect pbox;
 		bool is_horiz;
-		bool is_left = (t->nodes[parent].left == cur);
 
 		if (!arcwm_dwindle_leaf_rect(t, parent, work_area, cfg, &pbox))
 			break;
@@ -605,16 +611,12 @@ arcwm_dwindle_tree_resize_leaf(ArcwmDwindleTree *t, uintptr_t id,
 		if (is_horiz && !adjusted_x && delta_x != 0) {
 			float span = pbox.width > 1 ? (float)pbox.width : 1.0f;
 			float d = (float)delta_x / span;
-			if (!is_left)
-				d = -d;
 			t->nodes[parent].ratio = arcwm_dwindle_clamp_ratio(
 					t->nodes[parent].ratio + d);
 			adjusted_x = true;
 		} else if (!is_horiz && !adjusted_y && delta_y != 0) {
 			float span = pbox.height > 1 ? (float)pbox.height : 1.0f;
 			float d = (float)delta_y / span;
-			if (!is_left)
-				d = -d;
 			t->nodes[parent].ratio = arcwm_dwindle_clamp_ratio(
 					t->nodes[parent].ratio + d);
 			adjusted_y = true;
