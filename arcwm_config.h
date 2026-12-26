@@ -23,6 +23,13 @@
 #define ARCWM_MAX_INCLUDES 16
 #define ARCWM_MAX_INCLUDE_DEPTH 8
 #define ARCWM_MAX_OUTPUTS 8
+#define ARCWM_MAX_BINDS 128
+#define ARCWM_MAX_ENV 64
+#define ARCWM_MAX_EXEC 16
+#define ARCWM_MOD_SUPER 1u
+#define ARCWM_MOD_ALT 2u
+#define ARCWM_MOD_CTRL 4u
+#define ARCWM_MOD_SHIFT 8u
 
 typedef enum {
 	ARCWM_VRR_OFF = 0,
@@ -62,6 +69,31 @@ typedef struct {
 } ArcwmOutput;
 
 typedef struct {
+	unsigned int mods;
+	char key[32];
+	char action[32];
+	char arg[256];
+} ArcwmBind;
+
+typedef struct {
+	char name[64];
+	char value[256];
+} ArcwmEnv;
+
+typedef struct {
+	/* [input]: empty string or -1 means the built-in default */
+	char kb_layout[64], kb_variant[64], kb_options[128];
+	int repeat_rate, repeat_delay;
+	float accel_speed;
+	bool has_accel_speed;
+	int accel_flat, natural_scroll, tap_to_click, left_handed;
+	int disable_while_typing, focus_follows_mouse;
+	ArcwmBind binds[ARCWM_MAX_BINDS];
+	size_t bind_count;
+	ArcwmEnv env[ARCWM_MAX_ENV];
+	size_t env_count;
+	char exec_once[ARCWM_MAX_EXEC][256], exec[ARCWM_MAX_EXEC][256];
+	size_t exec_once_count, exec_count;
 	ArcwmOutput outputs[ARCWM_MAX_OUTPUTS];
 	size_t output_count;
 	int warnings;
@@ -96,6 +128,10 @@ static inline void
 arcwm_config_defaults(ArcwmConfig *cfg)
 {
 	memset(cfg, 0, sizeof(*cfg));
+	cfg->repeat_rate = cfg->repeat_delay = -1;
+	cfg->accel_flat = cfg->natural_scroll = cfg->tap_to_click = -1;
+	cfg->left_handed = cfg->disable_while_typing = -1;
+	cfg->focus_follows_mouse = -1;
 	cfg->decoration_enabled = true;
 	cfg->blur = true;
 	cfg->shadows = true;
@@ -391,6 +427,125 @@ arcwm_set_int(const char *v, int *out)
 }
 
 static inline int
+arcwm_set_flag(const char *v, int *out)
+{
+	bool b;
+	if (!arcwm_parse_bool(v, &b))
+		return -1;
+	*out = b;
+	return 1;
+}
+
+static inline int
+arcwm_set_input(ArcwmConfig *cfg, const char *k, const char *v)
+{
+#define STR(f) return arcwm_get_string(v, cfg->f, sizeof(cfg->f)) ? 1 : -1
+	if (!strcmp(k, "kb_layout")) STR(kb_layout);
+	if (!strcmp(k, "kb_variant")) STR(kb_variant);
+	if (!strcmp(k, "kb_options")) STR(kb_options);
+#undef STR
+	if (!strcmp(k, "repeat_rate")) return arcwm_set_int(v, &cfg->repeat_rate);
+	if (!strcmp(k, "repeat_delay")) return arcwm_set_int(v, &cfg->repeat_delay);
+	if (!strcmp(k, "accel_speed")) {
+		if (!arcwm_get_float(v, &cfg->accel_speed)
+				|| cfg->accel_speed < -1.0f || cfg->accel_speed > 1.0f)
+			return -1;
+		cfg->has_accel_speed = true;
+		return 1;
+	}
+	if (!strcmp(k, "accel_profile")) {
+		if (strcmp(v, "\"flat\"") && strcmp(v, "\"adaptive\""))
+			return -1;
+		cfg->accel_flat = !strcmp(v, "\"flat\"");
+		return 1;
+	}
+	if (!strcmp(k, "natural_scroll")) return arcwm_set_flag(v, &cfg->natural_scroll);
+	if (!strcmp(k, "tap_to_click")) return arcwm_set_flag(v, &cfg->tap_to_click);
+	if (!strcmp(k, "left_handed")) return arcwm_set_flag(v, &cfg->left_handed);
+	if (!strcmp(k, "disable_while_typing")) return arcwm_set_flag(v, &cfg->disable_while_typing);
+	if (!strcmp(k, "focus_follows_mouse")) return arcwm_set_flag(v, &cfg->focus_follows_mouse);
+	return 0;
+}
+
+/* "SUPER+SHIFT+Return" = "exec foot" */
+static inline int
+arcwm_set_bind(ArcwmConfig *cfg, char *k, const char *v)
+{
+	static const char *const plain[] = {"close", "quit", "reload", "none",
+		"toggle_floating", "toggle_fullscreen", "focus_next", "focus_prev"};
+	ArcwmBind *b;
+	char chord[96], value[288], *part, *plus, *space;
+	size_t i, len = strlen(k);
+	bool ok = false;
+
+	if (cfg->bind_count >= ARCWM_MAX_BINDS || !arcwm_get_string(v, value, sizeof(value)))
+		return -1;
+	b = &cfg->binds[cfg->bind_count];
+	memset(b, 0, sizeof(*b));
+	if (len >= 2 && k[0] == '"' && k[len - 1] == '"')
+		arcwm_unquote(k, chord, sizeof(chord));
+	else
+		snprintf(chord, sizeof(chord), "%s", k);
+	for (part = chord; (plus = strchr(part, '+')) && plus[1]; part = plus + 1) {
+		*plus = '\0';
+		if (!strcmp(part, "SUPER")) b->mods |= ARCWM_MOD_SUPER;
+		else if (!strcmp(part, "ALT")) b->mods |= ARCWM_MOD_ALT;
+		else if (!strcmp(part, "CTRL")) b->mods |= ARCWM_MOD_CTRL;
+		else if (!strcmp(part, "SHIFT")) b->mods |= ARCWM_MOD_SHIFT;
+		else return -1;
+	}
+	snprintf(b->key, sizeof(b->key), "%.31s", part);
+	if ((space = strchr(value, ' ')))
+		*space++ = '\0';
+	snprintf(b->action, sizeof(b->action), "%.31s", value);
+	snprintf(b->arg, sizeof(b->arg), "%.255s", space ? arcwm_trim(space) : "");
+
+	for (i = 0; i < sizeof(plain) / sizeof(plain[0]); i++)
+		if (!strcmp(b->action, plain[i]))
+			ok = !b->arg[0];
+	if (!strcmp(b->action, "exec"))
+		ok = b->arg[0] != '\0';
+	if (!strcmp(b->action, "workspace") || !strcmp(b->action, "move_to_workspace"))
+		ok = strlen(b->arg) == 1 && b->arg[0] >= '1' && b->arg[0] <= '9';
+	if (!strcmp(b->action, "focus_monitor") || !strcmp(b->action, "move_to_monitor"))
+		ok = !strcmp(b->arg, "left") || !strcmp(b->arg, "right");
+	if (!ok || !b->key[0])
+		return -1;
+	cfg->bind_count++;
+	return 1;
+}
+
+static inline int
+arcwm_set_env(ArcwmConfig *cfg, const char *k, const char *v)
+{
+	ArcwmEnv *e;
+	if (cfg->env_count >= ARCWM_MAX_ENV || !*k)
+		return -1;
+	e = &cfg->env[cfg->env_count];
+	snprintf(e->name, sizeof(e->name), "%.63s", k);
+	if (!arcwm_get_string(v, e->value, sizeof(e->value)))
+		return -1;
+	cfg->env_count++;
+	return 1;
+}
+
+/* exec_once = ["waybar", "foot"] (one line) */
+static inline int
+arcwm_set_list(const char *v, char list[][256], size_t *count)
+{
+	const char *p, *q;
+	size_t len = strlen(v);
+	if (len < 2 || v[0] != '[' || v[len - 1] != ']')
+		return -1;
+	for (p = strchr(v, '"'); p; p = strchr(q + 1, '"')) {
+		if (!(q = strchr(p + 1, '"')) || *count >= ARCWM_MAX_EXEC)
+			return -1;
+		snprintf(list[(*count)++], 256, "%.*s", (int)(q - p - 1), p + 1);
+	}
+	return 1;
+}
+
+static inline int
 arcwm_set_general(ArcwmConfig *cfg, const char *s, const char *k, const char *v, int line)
 {
 	if (!strcmp(s, "decoration")) {
@@ -499,7 +654,9 @@ arcwm_config_parse_string(ArcwmConfig *cfg, const char *text,
 				cfg->output_count++;
 			} else if (strcmp(section, "general") && strcmp(section, "misc")
 					&& strcmp(section, "decoration") && strcmp(section, "animations")
-					&& strcmp(section, "xwayland")) {
+					&& strcmp(section, "xwayland") && strcmp(section, "input")
+					&& strcmp(section, "binds") && strcmp(section, "env")
+					&& strcmp(section, "autostart")) {
 				ARCWM_WARN(cfg, ln, "unknown section \"%s\"", section);
 				strcpy(section, "?");
 			}
@@ -543,7 +700,17 @@ arcwm_config_parse_string(ArcwmConfig *cfg, const char *text,
 			if (rc == 1 && output->adaptive_sync == ARCWM_VRR_FULLSCREEN
 					&& !strcmp(key, "adaptive_sync"))
 				ARCWM_WARN(cfg, ln, "\"fullscreen\" adaptive sync is not implemented yet");
-		} else
+		} else if (!strcmp(section, "input"))
+			rc = arcwm_set_input(cfg, key, val);
+		else if (!strcmp(section, "binds"))
+			rc = arcwm_set_bind(cfg, key, val);
+		else if (!strcmp(section, "env"))
+			rc = arcwm_set_env(cfg, key, val);
+		else if (!strcmp(section, "autostart") && !strcmp(key, "exec_once"))
+			rc = arcwm_set_list(val, cfg->exec_once, &cfg->exec_once_count);
+		else if (!strcmp(section, "autostart") && !strcmp(key, "exec"))
+			rc = arcwm_set_list(val, cfg->exec, &cfg->exec_count);
+		else
 			rc = arcwm_set_general(cfg, section, key, val, ln);
 		if (rc == 0)
 			ARCWM_WARN(cfg, ln, "unknown key \"%s\"", key);

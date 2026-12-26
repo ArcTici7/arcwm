@@ -324,6 +324,7 @@ static void createmon(struct wl_listener *listener, void *data);
 static void createnotify(struct wl_listener *listener, void *data);
 static void createpointer(struct wlr_pointer *pointer);
 static void createpointerconstraint(struct wl_listener *listener, void *data);
+static void configurepointer(struct wlr_pointer *pointer);
 static void createpopup(struct wl_listener *listener, void *data);
 static void cursorconstrain(struct wlr_pointer_constraint_v1 *constraint);
 static void cursorframe(struct wl_listener *listener, void *data);
@@ -584,12 +585,14 @@ static int arcwm_throttle_hidden_only = 1;
 static int arcwm_direct_scanout = 1;
 static int arcwm_tearing_enabled = 0;
 static int arcwm_safe_mode = 0;
+static int arcwm_sloppyfocus = 1;
 static struct wl_event_source *arcwm_sighup_source;
 static void arcwm_apply_effects(void);
 static void arcwm_output_state(struct wlr_output *o, struct wlr_output_state *state, int *x, int *y);
 static void arcwm_sync_runtime_from_cfg(void);
 static void arcwm_load_config(int reload);
 static int arcwm_handle_sighup(int signal_number, void *data);
+#include "arcwm_input.h"
 #include "arcwm_throttle.h"
 #include "arcwm_ipc.h"
 
@@ -1549,27 +1552,31 @@ createnotify(struct wl_listener *listener, void *data)
 }
 
 void
-createpointer(struct wlr_pointer *pointer)
+configurepointer(struct wlr_pointer *pointer)
 {
 	struct libinput_device *device;
 	if (wlr_input_device_is_libinput(&pointer->base)
 			&& (device = wlr_libinput_get_device_handle(&pointer->base))) {
 
 		if (libinput_device_config_tap_get_finger_count(device)) {
-			libinput_device_config_tap_set_enabled(device, tap_to_click);
+			libinput_device_config_tap_set_enabled(device,
+					arcwm_cfg.tap_to_click >= 0 ? arcwm_cfg.tap_to_click : tap_to_click);
 			libinput_device_config_tap_set_drag_enabled(device, tap_and_drag);
 			libinput_device_config_tap_set_drag_lock_enabled(device, drag_lock);
 			libinput_device_config_tap_set_button_map(device, button_map);
 		}
 
 		if (libinput_device_config_scroll_has_natural_scroll(device))
-			libinput_device_config_scroll_set_natural_scroll_enabled(device, natural_scrolling);
+			libinput_device_config_scroll_set_natural_scroll_enabled(device,
+					arcwm_cfg.natural_scroll >= 0 ? arcwm_cfg.natural_scroll : natural_scrolling);
 
 		if (libinput_device_config_dwt_is_available(device))
-			libinput_device_config_dwt_set_enabled(device, disable_while_typing);
+			libinput_device_config_dwt_set_enabled(device, arcwm_cfg.disable_while_typing >= 0
+					? arcwm_cfg.disable_while_typing : disable_while_typing);
 
 		if (libinput_device_config_left_handed_is_available(device))
-			libinput_device_config_left_handed_set(device, left_handed);
+			libinput_device_config_left_handed_set(device,
+					arcwm_cfg.left_handed >= 0 ? arcwm_cfg.left_handed : left_handed);
 
 		if (libinput_device_config_middle_emulation_is_available(device))
 			libinput_device_config_middle_emulation_set_enabled(device, middle_button_emulation);
@@ -1584,11 +1591,20 @@ createpointer(struct wlr_pointer *pointer)
 			libinput_device_config_send_events_set_mode(device, send_events_mode);
 
 		if (libinput_device_config_accel_is_available(device)) {
-			libinput_device_config_accel_set_profile(device, accel_profile);
-			libinput_device_config_accel_set_speed(device, accel_speed);
+			libinput_device_config_accel_set_profile(device, arcwm_cfg.accel_flat < 0 ? accel_profile
+					: arcwm_cfg.accel_flat ? LIBINPUT_CONFIG_ACCEL_PROFILE_FLAT
+					: LIBINPUT_CONFIG_ACCEL_PROFILE_ADAPTIVE);
+			libinput_device_config_accel_set_speed(device, arcwm_cfg.has_accel_speed
+					? (double)arcwm_cfg.accel_speed : accel_speed);
 		}
 	}
 
+}
+
+void
+createpointer(struct wlr_pointer *pointer)
+{
+	configurepointer(pointer);
 	wlr_cursor_attach_input_device(cursor, &pointer->base);
 }
 
@@ -1685,7 +1701,7 @@ destroydrag(struct wl_listener *listener, void *data)
 
 	/* Focus enter isn't sent during drag, so the focus didn't follow the
 	 * pointer: give it now to the client the drag ended on */
-	if (sloppyfocus)
+	if (arcwm_sloppyfocus)
 		xytonode(cursor->x, cursor->y, NULL, &c, NULL, NULL, NULL);
 	focusclient(c && !client_is_unmanaged(c) ? c : focustop(selmon), NULL, 1);
 	motionnotify(0, NULL, 0, 0, 0, 0);
@@ -2269,6 +2285,10 @@ inputdevice(struct wl_listener *listener, void *data)
 	struct wlr_input_device *device = data;
 	uint32_t caps;
 
+	if (device->type == WLR_INPUT_DEVICE_KEYBOARD
+			|| device->type == WLR_INPUT_DEVICE_POINTER)
+		arcwm_track_device(device);
+
 	switch (device->type) {
 	case WLR_INPUT_DEVICE_KEYBOARD:
 		createkeyboard(wlr_keyboard_from_input_device(device));
@@ -2333,7 +2353,14 @@ keypress(struct wl_listener *listener, void *data)
 	 * attempt to process a compositor keybinding. */
 	if (!locked && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 		for (int i = 0; i < 2; i++) {
-			const Key *key = keybinding(group->mods, group->keysyms[i]);
+			const Key *key;
+			if (arcwm_handle_bind(group->mods, group->keysyms[i])) {
+				if (event->keycode < LENGTH(consumed))
+					consumed[event->keycode] = 1;
+				handled = 1;
+				break;
+			}
+			key = keybinding(group->mods, group->keysyms[i]);
 			if (key) {
 				if (event->keycode < LENGTH(consumed))
 					consumed[event->keycode] = 1;
@@ -2396,7 +2423,10 @@ keyrepeat(void *data)
 			1000 / group->wlr_group->keyboard.repeat_info.rate);
 
 	for (int i = 0; i < 2; i++) {
-		const Key *key = keybinding(group->mods, group->keysyms[i]);
+		const Key *key;
+		if (arcwm_handle_bind(group->mods, group->keysyms[i]))
+			break;
+		key = keybinding(group->mods, group->keysyms[i]);
 		if (key) {
 			key->func(&key->arg);
 			break;
@@ -2649,7 +2679,7 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 		wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
 
 		/* Update selmon (even while dragging a window) */
-		if (sloppyfocus)
+		if (arcwm_sloppyfocus)
 			selmon = xytomon(cursor->x, cursor->y);
 	}
 
@@ -2869,7 +2899,7 @@ pointerfocus(Client *c, LayerSurface *l, struct wlr_surface *surface, double sx,
 	struct timespec now;
 
 	/* The keyboard focus can't change during a drag, see destroydrag() */
-	if (surface != seat->pointer_state.focused_surface && sloppyfocus && time
+	if (surface != seat->pointer_state.focused_surface && arcwm_sloppyfocus && time
 			&& !seat->drag) {
 		if (c && (!client_is_unmanaged(c) || client_wants_focus(c))) {
 			focusclient(c, NULL, 0);
@@ -3147,6 +3177,8 @@ run(char *startup_cmd)
 	 * master, etc */
 	if (!wlr_backend_start(backend))
 		die("startup: backend_start");
+
+	arcwm_autostart(0);
 
 	/* Now that the socket exists and the backend is started, run the startup command */
 	if (startup_cmd) {
@@ -3840,6 +3872,52 @@ arcwm_output_state(struct wlr_output *o, struct wlr_output_state *state, int *x,
 	}
 }
 
+static void
+arcwm_apply_input(int reload)
+{
+	struct xkb_rule_names names = xkb_rules;
+	struct xkb_context *context;
+	struct xkb_keymap *keymap;
+	struct wlr_keyboard *kb = &kb_group->wlr_group->keyboard;
+	int i, rate, delay;
+	size_t e;
+
+	arcwm_sloppyfocus = arcwm_cfg.focus_follows_mouse >= 0
+			? arcwm_cfg.focus_follows_mouse : sloppyfocus;
+	for (e = 0; e < arcwm_cfg.env_count; e++)
+		setenv(arcwm_cfg.env[e].name, arcwm_cfg.env[e].value, 1);
+	arcwm_check_binds(&arcwm_cfg);
+
+	if (arcwm_cfg.kb_layout[0])
+		names.layout = arcwm_cfg.kb_layout;
+	if (arcwm_cfg.kb_variant[0])
+		names.variant = arcwm_cfg.kb_variant;
+	if (arcwm_cfg.kb_options[0])
+		names.options = arcwm_cfg.kb_options;
+	context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	keymap = xkb_keymap_new_from_names(context, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	rate = arcwm_cfg.repeat_rate >= 0 ? arcwm_cfg.repeat_rate : repeat_rate;
+	delay = arcwm_cfg.repeat_delay >= 0 ? arcwm_cfg.repeat_delay : repeat_delay;
+	if (keymap) {
+		wlr_keyboard_set_keymap(kb, keymap);
+		for (i = 0; reload && i < ARCWM_MAX_DEVICES; i++)
+			if (arcwm_devices[i].device
+					&& arcwm_devices[i].device->type == WLR_INPUT_DEVICE_KEYBOARD)
+				wlr_keyboard_set_keymap(wlr_keyboard_from_input_device(
+						arcwm_devices[i].device), keymap);
+		xkb_keymap_unref(keymap);
+	} else {
+		wlr_log(WLR_ERROR, "invalid keyboard layout settings, keeping the old keymap");
+	}
+	xkb_context_unref(context);
+	wlr_keyboard_set_repeat_info(kb, rate, delay);
+
+	for (i = 0; reload && i < ARCWM_MAX_DEVICES; i++)
+		if (arcwm_devices[i].device
+				&& arcwm_devices[i].device->type == WLR_INPUT_DEVICE_POINTER)
+			configurepointer(wlr_pointer_from_input_device(arcwm_devices[i].device));
+}
+
 void
 arcwm_load_config(int reload)
 {
@@ -3874,6 +3952,7 @@ arcwm_load_config(int reload)
 		arcwm_config_loaded = 0;
 		arcwm_sync_runtime_from_cfg();
 	}
+	arcwm_apply_input(reload);
 	if (reload) {
 		wl_list_for_each(c, &clients, link) {
 			const char *appid = client_get_appid(c);
@@ -3920,6 +3999,7 @@ int
 arcwm_handle_sighup(int signal_number, void *data)
 {
 	arcwm_load_config(1);
+	arcwm_autostart(1);
 	return 0;
 }
 
@@ -3927,6 +4007,7 @@ void
 reloadconfig(const Arg *arg)
 {
 	arcwm_load_config(1);
+	arcwm_autostart(1);
 }
 
 void
@@ -4623,6 +4704,7 @@ main(int argc, char *argv[])
 				die("arcwm: cannot find the config path");
 			if (arcwm_config_load_file(&check, path))
 				die("arcwm: %s: config is invalid or unreadable", path);
+			check.warnings += arcwm_check_binds(&check);
 			printf("%s: ok, %d warning(s)\n", path, check.warnings);
 			return EXIT_SUCCESS;
 		}
