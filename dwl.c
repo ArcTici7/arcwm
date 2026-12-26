@@ -611,6 +611,7 @@ static int arcwm_handle_sighup(int signal_number, void *data);
 #include "arcwm_input.h"
 #include "arcwm_throttle.h"
 #include "arcwm_ipc.h"
+#include "arcwm_watch.h"
 
 /* function implementations */
 void
@@ -1083,6 +1084,7 @@ cleanup(void)
 		wl_event_source_remove(arcwm_sighup_source);
 		arcwm_sighup_source = NULL;
 	}
+	arcwm_watch_finish();
 	arcwm_throttle_finish();
 	ipc_finish();
 	wl_display_destroy_clients(dpy);
@@ -3745,6 +3747,7 @@ setup(void)
 	tearing_control_mgr = wlr_tearing_control_manager_v1_create(dpy, 1);
 	arcwm_load_config(0);
 	arcwm_sighup_source = wl_event_loop_add_signal(event_loop, SIGHUP, arcwm_handle_sighup, NULL);
+	arcwm_watch_init();
 	wl_global_create(dpy, &zdwl_ipc_manager_v2_interface, 2, NULL, dwl_ipc_manager_bind);
 	arcwm_throttle_init();
 
