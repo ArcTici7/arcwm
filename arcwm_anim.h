@@ -3,6 +3,9 @@
  * (github.com/mangowm/mango, GPL-3.0). Included from dwl.c. */
 #define ARCWM_MAX_CLOSING 16
 
+/* Mango's close curve; it opens and moves with the configurable one */
+static const float arcwm_close_curve[4] = {0.08f, 0.92f, 0.0f, 1.0f};
+
 struct arcwm_closing {
 	struct wlr_scene_node *node;
 	int x, y;
@@ -27,9 +30,8 @@ arcwm_anim_on(void)
 
 /* y of the cubic bezier (0,0) (x1,y1) (x2,y2) (1,1) at horizontal position x */
 static double
-arcwm_ease(double x)
+arcwm_ease(const float *c, double x)
 {
-	const float *c = arcwm_cfg.anim_curve;
 	double lo = 0, hi = 1, t = x, u;
 	int i;
 
@@ -141,7 +143,9 @@ arcwm_anim_place(Client *c)
 		return;
 	}
 	c->anim_from_x = opening ? x : c->scene->node.x;
-	c->anim_from_y = opening ? y + h / 4 : c->scene->node.y;
+	/* slide in from the bottom edge of the monitor */
+	c->anim_from_y = opening && c->mon ? c->mon->m.y + c->mon->m.height
+			: c->scene->node.y;
 	c->anim_from_w = opening || !c->drawn_w ? w : c->drawn_w;
 	c->anim_from_h = opening || !c->drawn_h ? h : c->drawn_h;
 	c->anim_duration = opening ? arcwm_cfg.anim_open_ms : arcwm_cfg.anim_move_ms;
@@ -202,7 +206,7 @@ arcwm_anim_tick(void)
 		if (!c->anim_active)
 			continue;
 		p = c->anim_duration > 0 ? (double)(now - c->anim_start) / c->anim_duration : 1;
-		e = arcwm_ease(p);
+		e = arcwm_ease(arcwm_cfg.anim_curve, p);
 		wlr_scene_node_set_position(&c->scene->node,
 				c->anim_from_x + (int)round(e * (c->anim_to_x - c->anim_from_x)),
 				c->anim_from_y + (int)round(e * (c->anim_to_y - c->anim_from_y)));
@@ -222,9 +226,10 @@ arcwm_anim_tick(void)
 			g->node = NULL;
 			continue;
 		}
-		e = arcwm_ease(p);
-		wlr_scene_node_set_position(g->node, g->x, g->y + (int)round(e * 40));
-		arcwm_fade(g->node, (float)fmax(0, 1 - e));
+		e = arcwm_ease(arcwm_close_curve, p);
+		wlr_scene_node_set_position(g->node, g->x, g->y + (int)round(e * 80));
+		/* the fade is linear, unlike the movement */
+		arcwm_fade(g->node, (float)fmax(0, 1 - p));
 		busy = 1;
 	}
 	if (busy)
