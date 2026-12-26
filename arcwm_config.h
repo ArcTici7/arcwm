@@ -110,6 +110,8 @@ typedef struct {
 	bool preserve_split;
 	/* [animations] */
 	bool animations_enabled;
+	int anim_open_ms, anim_move_ms, anim_close_ms;
+	float anim_curve[4];
 	/* [misc] */
 	bool background_render;
 	bool throttle_hidden_only; /* true = "hidden", false = "unfocused" */
@@ -144,6 +146,13 @@ arcwm_config_defaults(ArcwmConfig *cfg)
 	cfg->gaps_out = 10;
 	cfg->preserve_split = false;
 	cfg->animations_enabled = true;
+	cfg->anim_open_ms = 400;
+	cfg->anim_move_ms = 500;
+	cfg->anim_close_ms = 300;
+	cfg->anim_curve[0] = 0.46f;
+	cfg->anim_curve[1] = 1.0f;
+	cfg->anim_curve[2] = 0.29f;
+	cfg->anim_curve[3] = 1.0f;
 	cfg->background_render = false;
 	cfg->throttle_hidden_only = true;
 	cfg->logs = true;
@@ -574,9 +583,18 @@ arcwm_set_general(ArcwmConfig *cfg, const char *s, const char *k, const char *v,
 	}
 	if (!strcmp(s, "dwindle") && !strcmp(k, "preserve_split"))
 		return arcwm_set_bool(v, &cfg->preserve_split);
-	if (!strcmp(s, "animations") && !strcmp(k, "enabled")) {
-		ARCWM_WARN(cfg, line, "animations are not implemented yet");
-		return arcwm_set_bool(v, &cfg->animations_enabled);
+	if (!strcmp(s, "animations")) {
+		float *c = cfg->anim_curve;
+		int used = 0;
+		if (!strcmp(k, "enabled")) return arcwm_set_bool(v, &cfg->animations_enabled);
+		if (!strcmp(k, "duration_open")) return arcwm_set_int(v, &cfg->anim_open_ms);
+		if (!strcmp(k, "duration_move")) return arcwm_set_int(v, &cfg->anim_move_ms);
+		if (!strcmp(k, "duration_close")) return arcwm_set_int(v, &cfg->anim_close_ms);
+		if (!strcmp(k, "curve"))
+			return sscanf(v, "[ %f , %f , %f , %f ]%n", &c[0], &c[1], &c[2], &c[3], &used) == 4
+					&& used && !v[used] && c[0] >= 0 && c[0] <= 1 && c[2] >= 0 && c[2] <= 1
+					? 1 : -1;
+		return 0;
 	}
 	if (!strcmp(s, "xwayland")) {
 		if (!strcmp(k, "scaling")) {

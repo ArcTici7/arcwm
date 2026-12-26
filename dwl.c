@@ -172,6 +172,9 @@ typedef struct {
 	int drag_was_tiled;
 	float split_ratio;
 	float opacity;
+	int anim_shown, anim_active, anim_duration;
+	int anim_from_x, anim_from_y, anim_to_x, anim_to_y;
+	int64_t anim_start;
 } Client;
 
 typedef struct {
@@ -609,6 +612,7 @@ static void arcwm_sync_runtime_from_cfg(void);
 static void arcwm_load_config(int reload);
 static int arcwm_handle_sighup(int signal_number, void *data);
 #include "arcwm_input.h"
+#include "arcwm_anim.h"
 #include "arcwm_throttle.h"
 #include "arcwm_ipc.h"
 #include "arcwm_watch.h"
@@ -669,7 +673,7 @@ applygeom(Client *c)
 
 	/* Update scene-graph, including borders. The border is a rectangle with
 	 * a hole for the content, so their rounded corners stay concentric. */
-	wlr_scene_node_set_position(&c->scene->node, c->geom.x, c->geom.y);
+	arcwm_anim_place(c);
 	wlr_scene_node_set_position(&c->scene_surface->node, c->bw, c->bw);
 	wlr_scene_rect_set_size(c->border, c->geom.width, c->geom.height);
 	wlr_scene_rect_set_corner_radius(c->border, outer);
@@ -3135,6 +3139,7 @@ rendermon(struct wl_listener *listener, void *data)
 	int hint_async = 0;
 	int want_tearing = 0;
 
+	arcwm_anim_tick();
 	if (!wlr_scene_output_needs_frame(m->scene_output))
 		return;
 
@@ -4516,7 +4521,9 @@ unmapnotify(struct wl_listener *listener, void *data)
 	if (!client_is_unmanaged(c)) {
 		/* Keep showing the client until the transaction rearranging the
 		 * remaining ones is applied, to not show a gap */
-		if ((ghost = snapshot(&c->scene->node, c->scene->node.parent, NULL))) {
+		if (arcwm_anim_close(c)) {
+			transactionschedule();
+		} else if ((ghost = snapshot(&c->scene->node, c->scene->node.parent, NULL))) {
 			if ((slot = wl_array_add(&ghosts, sizeof(ghost))))
 				*slot = ghost;
 			else
