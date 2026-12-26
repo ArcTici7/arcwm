@@ -1,6 +1,6 @@
-/* Window animations modelled on Mango's defaults: slide on open, a curve for
- * movement, fade on close. Only position and opacity are animated, so size
- * changes are still instant. Included from dwl.c. */
+/* Window animations. The technique (interpolating the whole box and scaling
+ * buffers every frame) and the default timings follow Mango
+ * (github.com/mangowm/mango, GPL-3.0). Included from dwl.c. */
 #define ARCWM_MAX_CLOSING 16
 
 struct arcwm_closing {
@@ -47,6 +47,64 @@ arcwm_ease(double x)
 	return 3 * u * u * t * c[1] + 3 * u * t * t * c[3] + t * t * t;
 }
 
+struct arcwm_scale {
+	float x, y;
+	struct wlr_box clip;
+};
+
+/* Stretch each buffer of a window; applies to this frame only if the client
+ * commits again, so it is redone on every tick */
+static void
+arcwm_scale_buffer(struct wlr_scene_buffer *buffer, int sx, int sy, void *data)
+{
+	struct arcwm_scale *s = data;
+	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buffer);
+	int w, h;
+
+	if (!ss)
+		return;
+	/* the size wlroots would show: the surface cut down to the window clip */
+	w = ss->surface->current.width - s->clip.x;
+	h = ss->surface->current.height - s->clip.y;
+	if (s->clip.width > 0 && s->clip.width < w)
+		w = s->clip.width;
+	if (s->clip.height > 0 && s->clip.height < h)
+		h = s->clip.height;
+	if (w > 0 && h > 0)
+		wlr_scene_buffer_set_dest_size(buffer,
+				(int)fmaxf(1, roundf((float)w * s->x)),
+				(int)fmaxf(1, roundf((float)h * s->y)));
+}
+
+/* Draw a window's decorations and content at a given size */
+static void
+arcwm_anim_draw(Client *c, int w, int h)
+{
+	int bw = (int)c->bw;
+	int radius = cornerradius(c);
+	int outer = radius ? radius + bw : 0;
+	int cw = w - 2 * bw > 1 ? w - 2 * bw : 1;
+	int ch = h - 2 * bw > 1 ? h - 2 * bw : 1;
+	int tw = c->geom.width - 2 * bw, th = c->geom.height - 2 * bw;
+	struct arcwm_scale s = {
+		.x = tw > 0 ? (float)cw / (float)tw : 1,
+		.y = th > 0 ? (float)ch / (float)th : 1,
+	};
+
+	c->drawn_w = w;
+	c->drawn_h = h;
+	wlr_scene_rect_set_size(c->border, cw + 2 * bw, ch + 2 * bw);
+	wlr_scene_rect_set_clipped_region(c->border, (struct clipped_region){
+			.area = { bw, bw, cw, ch }, .corners = corner_radii_all(radius) });
+	wlr_scene_shadow_set_size(c->shadow, w + 2 * shadow_sigma, h + 2 * shadow_sigma);
+	wlr_scene_shadow_set_clipped_region(c->shadow, (struct clipped_region){
+			.area = { shadow_sigma, shadow_sigma, w, h },
+			.corners = corner_radii_all(outer) });
+	wlr_scene_blur_set_size(c->blur, cw, ch);
+	client_get_clip(c, &s.clip);
+	wlr_scene_node_for_each_buffer(&c->scene_surface->node, arcwm_scale_buffer, &s);
+}
+
 static void
 arcwm_anim_schedule(void)
 {
@@ -56,28 +114,36 @@ arcwm_anim_schedule(void)
 			wlr_output_schedule_frame(m->wlr_output);
 }
 
-/* Place a window, gliding there unless the user is dragging or resizing */
+/* Place a window, gliding and resizing there unless the user is dragging */
 static void
 arcwm_anim_place(Client *c)
 {
 	int x = c->geom.x, y = c->geom.y;
+	int w = c->geom.width, h = c->geom.height;
 	int opening = !c->anim_shown && !client_is_unmanaged(c);
 	int direct = !arcwm_anim_on() || c->isfullscreen || client_is_unmanaged(c)
 			|| !c->scene->node.enabled || cursor_mode == CurResize
 			|| (cursor_mode == CurMove && c == grabc);
 
 	c->anim_shown = 1;
-	if (!direct && !opening && c->anim_to_x == x && c->anim_to_y == y)
+	if (!direct && !opening && c->anim_to_x == x && c->anim_to_y == y
+			&& c->anim_to_w == w && c->anim_to_h == h)
 		return; /* already there or on the way */
 	c->anim_to_x = x;
 	c->anim_to_y = y;
+	c->anim_to_w = w;
+	c->anim_to_h = h;
 	c->anim_active = 0;
 	if (direct) {
+		c->drawn_w = w;
+		c->drawn_h = h;
 		wlr_scene_node_set_position(&c->scene->node, x, y);
 		return;
 	}
 	c->anim_from_x = opening ? x : c->scene->node.x;
-	c->anim_from_y = opening ? y + c->geom.height / 4 : c->scene->node.y;
+	c->anim_from_y = opening ? y + h / 4 : c->scene->node.y;
+	c->anim_from_w = opening || !c->drawn_w ? w : c->drawn_w;
+	c->anim_from_h = opening || !c->drawn_h ? h : c->drawn_h;
 	c->anim_duration = opening ? arcwm_cfg.anim_open_ms : arcwm_cfg.anim_move_ms;
 	c->anim_start = arcwm_anim_ms();
 	c->anim_active = 1;
@@ -140,6 +206,9 @@ arcwm_anim_tick(void)
 		wlr_scene_node_set_position(&c->scene->node,
 				c->anim_from_x + (int)round(e * (c->anim_to_x - c->anim_from_x)),
 				c->anim_from_y + (int)round(e * (c->anim_to_y - c->anim_from_y)));
+		arcwm_anim_draw(c,
+				c->anim_from_w + (int)round(e * (c->anim_to_w - c->anim_from_w)),
+				c->anim_from_h + (int)round(e * (c->anim_to_h - c->anim_from_h)));
 		c->anim_active = p < 1;
 		busy |= c->anim_active;
 	}

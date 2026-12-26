@@ -148,7 +148,7 @@ arcwm_config_defaults(ArcwmConfig *cfg)
 	cfg->animations_enabled = true;
 	cfg->anim_open_ms = 400;
 	cfg->anim_move_ms = 500;
-	cfg->anim_close_ms = 300;
+	cfg->anim_close_ms = 800;
 	cfg->anim_curve[0] = 0.46f;
 	cfg->anim_curve[1] = 1.0f;
 	cfg->anim_curve[2] = 0.29f;
